@@ -8,7 +8,10 @@ use drafting::{
     ensure_property_line_layer, extract_polyline, make_property_polyline, read_table, table_record,
     XDATA_APP,
 };
-use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogRow, DialogValue};
+use ocs_plugin_api::dialog::{
+    DialogActionResponse, DialogControl, DialogDef, DialogEvent, DialogResponse, DialogRow,
+    DialogValue,
+};
 use ocs_plugin_api::host::acadrust::LwPolyline;
 use ocs_plugin_api::host::{
     BuiltinPlugin, CommandStep, EntityType, Handle, HostApi, InteractiveCommand, PreviewWire,
@@ -18,8 +21,11 @@ use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, Ribb
 
 const TABLE_HEADER: &str = "Distance,N/S,Bearing,E/W,Type,Radius,L/R
 ";
+const GONS_TABLE_HEADER: &str = "Distance,Gons,Type,Radius,L/R
+";
 const DIALOG_TABLE_ID: &str = "segments";
 const DIALOG_CLOSE_ID: &str = "close";
+const DIALOG_ANGLE_UNIT_ID: &str = "angle_unit";
 const DIALOG_WIDTH: f32 = 860.0;
 
 static MANIFEST: PluginManifest = PluginManifest {
@@ -146,6 +152,7 @@ struct PendingTagApply {
     unit_suffix: String,
     include_tick: bool,
     replace_existing: bool,
+    angle_unit: survey::AngleUnit,
 }
 
 #[derive(Clone)]
@@ -157,6 +164,7 @@ struct PendingTableApply {
     decimals: usize,
     compact_bearing: bool,
     label_stations: bool,
+    angle_unit: survey::AngleUnit,
 }
 
 #[derive(Clone)]
@@ -183,6 +191,7 @@ struct PropertyLinesPlugin {
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
     pending_area: Arc<Mutex<Option<PendingAreaApply>>>,
     pending_north: Arc<Mutex<Option<PendingNorthApply>>>,
+    angle_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
 impl BuiltinPlugin for PropertyLinesPlugin {
@@ -197,20 +206,31 @@ impl BuiltinPlugin for PropertyLinesPlugin {
         let trimmed = command.trim();
         if trimmed.eq_ignore_ascii_case("PL_CREATE") {
             let layer = ensure_property_line_layer(host);
-            host.start_interactive(Box::new(ChooseCreationModeCommand::new(layer)));
+            let unit = self.current_angle_unit();
+            host.start_interactive(Box::new(ChooseCreationModeCommand::new(
+                layer,
+                unit,
+                Arc::clone(&self.angle_unit),
+            )));
             return true;
         }
         if trimmed.eq_ignore_ascii_case("PL_TABLE_MODE") {
-            return self.create_from_table(host, TABLE_HEADER);
+            let header = match self.current_angle_unit() {
+                survey::AngleUnit::DmsBearings => TABLE_HEADER,
+                survey::AngleUnit::Gons => GONS_TABLE_HEADER,
+            };
+            return self.create_from_table(host, header);
         }
         if trimmed.eq_ignore_ascii_case("PL_SKETCH") {
             let layer = ensure_property_line_layer(host);
-            host.start_interactive(Box::new(SketchBoundary::new(layer)));
+            let unit = self.current_angle_unit();
+            host.start_interactive(Box::new(SketchBoundary::new(layer, unit)));
             return true;
         }
         if trimmed.eq_ignore_ascii_case("PL_SKETCH_RECT") {
             let layer = ensure_property_line_layer(host);
-            host.start_interactive(Box::new(SketchRectBoundary::new(layer)));
+            let unit = self.current_angle_unit();
+            host.start_interactive(Box::new(SketchRectBoundary::new(layer, unit)));
             return true;
         }
         if trimmed.eq_ignore_ascii_case("PL_IMPORT") {
@@ -304,6 +324,14 @@ impl BuiltinPlugin for PropertyLinesPlugin {
 }
 
 impl PropertyLinesPlugin {
+    fn current_angle_unit(&self) -> survey::AngleUnit {
+        self.angle_unit
+            .lock()
+            .ok()
+            .map(|u| *u)
+            .unwrap_or(survey::AngleUnit::DmsBearings)
+    }
+
     fn take_pending_picks(&self) -> Vec<Handle> {
         self.pending_pick
             .lock()
@@ -314,7 +342,11 @@ impl PropertyLinesPlugin {
 
     fn create_from_table(&self, host: &mut dyn HostApi, initial: &str) -> bool {
         let layer = ensure_property_line_layer(host);
-        host.start_interactive(Box::new(new_place_boundary(initial, layer)));
+        host.start_interactive(Box::new(new_place_boundary(
+            initial,
+            layer,
+            Arc::clone(&self.angle_unit),
+        )));
         true
     }
 
@@ -357,9 +389,11 @@ impl PropertyLinesPlugin {
                 return;
             }
         };
-        let csv = read_table(entity.common().extended_data.get_record(XDATA_APP))
-            .unwrap_or_else(|| table_from_polyline(&points, &bulges, was_closed));
-        let (rows, close_polygon) = csv_to_dialog_rows(&csv);
+        let fallback_unit = self.current_angle_unit();
+        let csv = read_table(entity.common().extended_data.get_record(XDATA_APP)).unwrap_or_else(
+            || table_from_polyline_with_unit(&points, &bulges, was_closed, fallback_unit),
+        );
+        let (angle_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(&csv);
         if let Ok(mut slot) = self.pending_edit.lock() {
             *slot = None;
         }
@@ -368,9 +402,11 @@ impl PropertyLinesPlugin {
             origin: points[0],
             rows,
             close_polygon,
+            angle_unit,
             error: None,
             active: true,
             pending_edit: Arc::clone(&self.pending_edit),
+            shared_unit: Arc::clone(&self.angle_unit),
         }));
     }
 
@@ -459,15 +495,26 @@ impl PropertyLinesPlugin {
             return;
         }
         let default_height = drafting::default_annotation_height(&points);
+        let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+            .map(|csv| {
+                if survey::csv_uses_gons(&csv) {
+                    survey::AngleUnit::Gons
+                } else {
+                    survey::AngleUnit::DmsBearings
+                }
+            })
+            .unwrap_or_else(|| self.current_angle_unit());
         if let Ok(mut slot) = self.pending_tag.lock() {
             *slot = None;
         }
         host.start_interactive(Box::new(TagOptionsCommand {
             handle,
             default_height,
+            angle_unit: default_unit,
             error: None,
             active: true,
             pending_tag: Arc::clone(&self.pending_tag),
+            shared_unit: Arc::clone(&self.angle_unit),
         }));
     }
 
@@ -505,6 +552,7 @@ impl PropertyLinesPlugin {
             pending.decimals,
             &pending.unit_suffix,
             pending.include_tick,
+            pending.angle_unit,
         );
         host.begin_undo_group("Tag Property Line Segments");
         if pending.replace_existing {
@@ -559,6 +607,15 @@ impl PropertyLinesPlugin {
             return;
         }
         let default_height = drafting::default_annotation_height(&points);
+        let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+            .map(|csv| {
+                if survey::csv_uses_gons(&csv) {
+                    survey::AngleUnit::Gons
+                } else {
+                    survey::AngleUnit::DmsBearings
+                }
+            })
+            .unwrap_or_else(|| self.current_angle_unit());
         if let Ok(mut slot) = self.pending_table.lock() {
             *slot = None;
         }
@@ -573,7 +630,9 @@ impl PropertyLinesPlugin {
             decimals: 2,
             compact_bearing: true,
             label_stations: true,
+            angle_unit: default_unit,
             pending_table: Arc::clone(&self.pending_table),
+            shared_unit: Arc::clone(&self.angle_unit),
         }));
     }
 
@@ -612,6 +671,7 @@ impl PropertyLinesPlugin {
             pending.text_height,
             pending.decimals,
             pending.compact_bearing,
+            pending.angle_unit,
             None,
         );
         let station_labels = if pending.label_stations {
@@ -756,12 +816,15 @@ impl PropertyLinesPlugin {
         if let Ok(mut slot) = self.pending_north.lock() {
             *slot = None;
         }
+        let unit = self.current_angle_unit();
         host.start_interactive(Box::new(NorthArrowCommand {
             stage: NorthArrowStage::Dialog,
             scale: 1.0,
             rotation_deg: 0.0,
+            angle_unit: unit,
             error: None,
             pending_north: Arc::clone(&self.pending_north),
+            shared_unit: Arc::clone(&self.angle_unit),
         }));
     }
 
@@ -800,22 +863,45 @@ impl PropertyLinesPlugin {
     }
 }
 
+fn set_shared_angle_unit(shared: &Arc<Mutex<survey::AngleUnit>>, unit: survey::AngleUnit) {
+    if let Ok(mut slot) = shared.lock() {
+        *slot = unit;
+    }
+}
+
+fn extract_angle_unit(
+    values: &HashMap<String, DialogValue>,
+    fallback: survey::AngleUnit,
+) -> survey::AngleUnit {
+    match values.get(DIALOG_ANGLE_UNIT_ID) {
+        Some(DialogValue::Choice { index, .. }) => survey::AngleUnit::from_choice_index(*index),
+        _ => fallback,
+    }
+}
+
 fn table_from_polyline(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> String {
-    let mut csv = String::from(TABLE_HEADER);
+    table_from_polyline_with_unit(points, bulges, closed, survey::AngleUnit::DmsBearings)
+}
+
+fn table_from_polyline_with_unit(
+    points: &[[f64; 3]],
+    bulges: &[f64],
+    closed: bool,
+    angle_unit: survey::AngleUnit,
+) -> String {
+    let mut csv = String::from(match angle_unit {
+        survey::AngleUnit::DmsBearings => TABLE_HEADER,
+        survey::AngleUnit::Gons => GONS_TABLE_HEADER,
+    });
     let segment_count = if closed { points.len() } else { points.len() - 1 };
     for index in 0..segment_count {
         let next = (index + 1) % points.len();
         let dx = points[next][0] - points[index][0];
         let dy = points[next][1] - points[index][1];
         let chord = dx.hypot(dy);
-        if chord <= 1.0e-9 { continue; }
-        let angle = dx.abs().atan2(dy.abs()).to_degrees();
-        let hundredths = (angle * 360_000.0).round() as u64;
-        let degrees = hundredths / 360_000;
-        let minutes = (hundredths % 360_000) / 6_000;
-        let seconds = (hundredths % 6_000) as f64 / 100.0;
-        let ns = if dy < 0.0 { "S" } else { "N" };
-        let ew = if dx < 0.0 { "W" } else { "E" };
+        if chord <= 1.0e-9 {
+            continue;
+        }
         let bulge = bulges.get(index).copied().unwrap_or(0.0);
         let (kind, radius, side) = if bulge.abs() > 1.0e-12 {
             let included = 4.0 * bulge.abs().atan();
@@ -824,10 +910,31 @@ fn table_from_polyline(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Str
         } else {
             ("Line", String::new(), "R")
         };
-        csv.push_str(&format!(
-            "{chord:.12},{ns},{degrees}° {minutes:02}' {seconds:05.2}\",{ew},{kind},{radius},{side}
+        match angle_unit {
+            survey::AngleUnit::DmsBearings => {
+                let angle = dx.abs().atan2(dy.abs()).to_degrees();
+                let hundredths = (angle * 360_000.0).round() as u64;
+                let degrees = hundredths / 360_000;
+                let minutes = (hundredths % 360_000) / 6_000;
+                let seconds = (hundredths % 6_000) as f64 / 100.0;
+                let ns = if dy < 0.0 { "S" } else { "N" };
+                let ew = if dx < 0.0 { "W" } else { "E" };
+                csv.push_str(&format!(
+                    "{chord:.12},{ns},{degrees}° {minutes:02}' {seconds:05.2}\",{ew},{kind},{radius},{side}
 "
-        ));
+                ));
+            }
+            survey::AngleUnit::Gons => {
+                let gons = survey::azimuth_gons_from_delta(dx, dy);
+                let ten_thousandths = (gons * 10_000.0).round() as u64 % 4_000_000;
+                let whole = ten_thousandths / 10_000;
+                let frac = ten_thousandths % 10_000;
+                csv.push_str(&format!(
+                    "{chord:.12},{whole}.{frac:04},{kind},{radius},{side}
+"
+                ));
+            }
+        }
     }
     csv
 }
@@ -847,17 +954,30 @@ fn format_boundary_summary(boundary: &survey::Boundary) -> String {
 }
 
 fn starter_dialog_row() -> Vec<String> {
-    vec![
-        String::new(),
-        "N".to_string(),
-        "0".to_string(),
-        "0".to_string(),
-        "0".to_string(),
-        "E".to_string(),
-        "Line".to_string(),
-        String::new(),
-        "R".to_string(),
-    ]
+    starter_dialog_row_for_unit(survey::AngleUnit::DmsBearings)
+}
+
+fn starter_dialog_row_for_unit(unit: survey::AngleUnit) -> Vec<String> {
+    match unit {
+        survey::AngleUnit::DmsBearings => vec![
+            String::new(),
+            "N".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "E".to_string(),
+            "Line".to_string(),
+            String::new(),
+            "R".to_string(),
+        ],
+        survey::AngleUnit::Gons => vec![
+            String::new(),
+            "0.0000".to_string(),
+            "Line".to_string(),
+            String::new(),
+            "R".to_string(),
+        ],
+    }
 }
 
 fn bearing_to_dms_cells(value: &str) -> [String; 3] {
@@ -879,8 +999,191 @@ fn bearing_to_dms_cells(value: &str) -> [String; 3] {
     ]
 }
 
+fn format_gons_cell(gons: f64) -> String {
+    let ten_thousandths = (gons * 10_000.0).round() as u64;
+    if ten_thousandths >= 4_000_000 {
+        if (gons - 400.0).abs() <= 1.0e-5 {
+            return "400.0000".to_string();
+        }
+        let wrapped = ten_thousandths % 4_000_000;
+        return format!("{}.{:04}", wrapped / 10_000, wrapped % 10_000);
+    }
+    format!(
+        "{}.{:04}",
+        ten_thousandths / 10_000,
+        ten_thousandths % 10_000
+    )
+}
+
+fn delta_to_dms_fields(dx: f64, dy: f64) -> (&'static str, String, String, String, &'static str) {
+    let ns = if dy < 0.0 { "S" } else { "N" };
+    let ew = if dx < 0.0 { "W" } else { "E" };
+    let angle = dx.abs().atan2(dy.abs()).to_degrees();
+    let hundredths = (angle * 360_000.0).round() as u64;
+    let degrees = hundredths / 360_000;
+    let minutes = (hundredths % 360_000) / 6_000;
+    let seconds_hundredths = hundredths % 6_000;
+    let sec_str = if seconds_hundredths % 100 == 0 {
+        format!("{}", seconds_hundredths / 100)
+    } else {
+        format!("{:.2}", seconds_hundredths as f64 / 100.0)
+    };
+    (ns, degrees.to_string(), minutes.to_string(), sec_str, ew)
+}
+
+fn normalize_kind_cell(raw: &str) -> String {
+    let upper = raw.trim().to_uppercase();
+    if upper == "ARC" || upper == "ARCO" {
+        "Arc".to_string()
+    } else {
+        "Line".to_string()
+    }
+}
+
+fn normalize_lr_cell(raw: &str) -> String {
+    let upper = raw.trim().to_uppercase();
+    if upper == "L" || upper == "I" {
+        "L".to_string()
+    } else {
+        "R".to_string()
+    }
+}
+
+fn convert_dialog_rows(
+    rows: &[Vec<String>],
+    from: survey::AngleUnit,
+    to: survey::AngleUnit,
+) -> Vec<Vec<String>> {
+    if from == to {
+        return rows.to_vec();
+    }
+    let converted: Vec<Vec<String>> = rows
+        .iter()
+        .map(|raw| {
+            let cell = |i: usize| raw.get(i).map(|s| s.trim()).unwrap_or("");
+            match (from, to) {
+                (survey::AngleUnit::DmsBearings, survey::AngleUnit::Gons) => {
+                    let distance = cell(0);
+                    let ns_raw = cell(1);
+                    let deg_raw = cell(2);
+                    let min_raw = cell(3);
+                    let sec_raw = cell(4);
+                    let ew_raw = cell(5);
+                    let kind = normalize_kind_cell(cell(6));
+                    let radius = cell(7);
+                    let lr = normalize_lr_cell(cell(8));
+                    let blank = distance.is_empty()
+                        && radius.is_empty()
+                        && (deg_raw.is_empty() || deg_raw == "0")
+                        && (min_raw.is_empty() || min_raw == "0")
+                        && (sec_raw.is_empty() || sec_raw == "0");
+                    if blank {
+                        return vec![
+                            String::new(),
+                            "0.0000".to_string(),
+                            kind,
+                            String::new(),
+                            lr,
+                        ];
+                    }
+                    let deg = if deg_raw.is_empty() { "0" } else { deg_raw };
+                    let min = if min_raw.is_empty() { "0" } else { min_raw };
+                    let sec = if sec_raw.is_empty() { "0" } else { sec_raw };
+                    let gons_str = match survey::parse_bearing(&format!("{deg}° {min}' {sec}\"")) {
+                        Ok(b_deg) => {
+                            let rad = b_deg.to_radians();
+                            let ns_sign = if ns_raw.eq_ignore_ascii_case("S") {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            let ew_sign = if ew_raw.eq_ignore_ascii_case("W")
+                                || ew_raw.eq_ignore_ascii_case("O")
+                            {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            let gons = survey::azimuth_gons_from_delta(
+                                ew_sign * rad.sin(),
+                                ns_sign * rad.cos(),
+                            );
+                            format_gons_cell(gons)
+                        }
+                        Err(_) => "0.0000".to_string(),
+                    };
+                    vec![distance.to_string(), gons_str, kind, radius.to_string(), lr]
+                }
+                (survey::AngleUnit::Gons, survey::AngleUnit::DmsBearings) => {
+                    let distance = cell(0);
+                    let gons_raw = cell(1);
+                    let kind = normalize_kind_cell(cell(2));
+                    let radius = cell(3);
+                    let lr = normalize_lr_cell(cell(4));
+                    let blank = distance.is_empty()
+                        && radius.is_empty()
+                        && (gons_raw.is_empty() || gons_raw == "0" || gons_raw == "0.0000");
+                    if blank {
+                        return vec![
+                            String::new(),
+                            "N".to_string(),
+                            "0".to_string(),
+                            "0".to_string(),
+                            "0".to_string(),
+                            "E".to_string(),
+                            kind,
+                            String::new(),
+                            lr,
+                        ];
+                    }
+                    let (ns, deg, min, sec, ew) = match survey::parse_gon(gons_raw) {
+                        Ok(gons) => {
+                            let rad = gons * (std::f64::consts::TAU / 400.0);
+                            delta_to_dms_fields(rad.sin(), rad.cos())
+                        }
+                        Err(_) => (
+                            "N",
+                            "0".to_string(),
+                            "0".to_string(),
+                            "0".to_string(),
+                            "E",
+                        ),
+                    };
+                    vec![
+                        distance.to_string(),
+                        ns.to_string(),
+                        deg,
+                        min,
+                        sec,
+                        ew.to_string(),
+                        kind,
+                        radius.to_string(),
+                        lr,
+                    ]
+                }
+                _ => raw.clone(),
+            }
+        })
+        .collect();
+    if converted.is_empty() {
+        vec![starter_dialog_row_for_unit(to)]
+    } else {
+        converted
+    }
+}
+
 fn csv_to_dialog_rows(csv_text: &str) -> (Vec<Vec<String>>, bool) {
+    let (_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(csv_text);
+    (rows, close_polygon)
+}
+
+fn csv_to_dialog_rows_with_unit(csv_text: &str) -> (survey::AngleUnit, Vec<Vec<String>>, bool) {
     let trimmed = csv_text.trim_start_matches('\u{feff}');
+    let unit = if survey::csv_uses_gons(trimmed) {
+        survey::AngleUnit::Gons
+    } else {
+        survey::AngleUnit::DmsBearings
+    };
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .flexible(true)
@@ -895,42 +1198,64 @@ fn csv_to_dialog_rows(csv_text: &str) -> (Vec<Vec<String>>, bool) {
             continue;
         }
         let field = |idx: usize| record.get(idx).unwrap_or("").trim();
-        let kind_upper = field(4).to_uppercase();
-        if kind_upper == "CLOSE" || kind_upper == "CERRAR" {
-            close_polygon = true;
-            continue;
+        match unit {
+            survey::AngleUnit::Gons => {
+                let kind_upper = field(2).to_uppercase();
+                let alt_close = field(4).to_uppercase();
+                if kind_upper == "CLOSE"
+                    || kind_upper == "CERRAR"
+                    || alt_close == "CLOSE"
+                    || alt_close == "CERRAR"
+                {
+                    close_polygon = true;
+                    continue;
+                }
+                let distance = field(0).to_string();
+                let gons_str = match survey::parse_gon(field(1)) {
+                    Ok(g) => format_gons_cell(g),
+                    Err(_) => {
+                        if field(1).is_empty() {
+                            "0.0000".to_string()
+                        } else {
+                            field(1).to_string()
+                        }
+                    }
+                };
+                let kind = normalize_kind_cell(field(2));
+                let radius = field(3).to_string();
+                let lr = normalize_lr_cell(field(4));
+                rows.push(vec![distance, gons_str, kind, radius, lr]);
+            }
+            survey::AngleUnit::DmsBearings => {
+                let kind_upper = field(4).to_uppercase();
+                if kind_upper == "CLOSE" || kind_upper == "CERRAR" {
+                    close_polygon = true;
+                    continue;
+                }
+                let distance = field(0).to_string();
+                let ns = if field(1).eq_ignore_ascii_case("S") {
+                    "S".to_string()
+                } else {
+                    "N".to_string()
+                };
+                let [deg, min, sec] = bearing_to_dms_cells(field(2));
+                let ew_upper = field(3).to_uppercase();
+                let ew = if ew_upper == "W" || ew_upper == "O" {
+                    "W".to_string()
+                } else {
+                    "E".to_string()
+                };
+                let kind = normalize_kind_cell(field(4));
+                let radius = field(5).to_string();
+                let lr = normalize_lr_cell(field(6));
+                rows.push(vec![distance, ns, deg, min, sec, ew, kind, radius, lr]);
+            }
         }
-        let distance = field(0).to_string();
-        let ns = if field(1).eq_ignore_ascii_case("S") {
-            "S".to_string()
-        } else {
-            "N".to_string()
-        };
-        let [deg, min, sec] = bearing_to_dms_cells(field(2));
-        let ew_upper = field(3).to_uppercase();
-        let ew = if ew_upper == "W" || ew_upper == "O" {
-            "W".to_string()
-        } else {
-            "E".to_string()
-        };
-        let kind = if kind_upper == "ARC" || kind_upper == "ARCO" {
-            "Arc".to_string()
-        } else {
-            "Line".to_string()
-        };
-        let radius = field(5).to_string();
-        let lr_upper = field(6).to_uppercase();
-        let lr = if lr_upper == "L" || lr_upper == "I" {
-            "L".to_string()
-        } else {
-            "R".to_string()
-        };
-        rows.push(vec![distance, ns, deg, min, sec, ew, kind, radius, lr]);
     }
     if rows.is_empty() {
-        rows.push(starter_dialog_row());
+        rows.push(starter_dialog_row_for_unit(unit));
     }
-    (rows, close_polygon)
+    (unit, rows, close_polygon)
 }
 
 fn csv_escape_field(value: &str) -> String {
@@ -941,91 +1266,168 @@ fn dialog_rows_to_boundary(
     rows: &[Vec<String>],
     close_polygon: bool,
 ) -> Result<(String, survey::Boundary), String> {
-    let mut csv = String::from(TABLE_HEADER);
+    dialog_rows_to_boundary_with_unit(rows, close_polygon, survey::AngleUnit::DmsBearings)
+}
+
+fn dialog_rows_to_boundary_with_unit(
+    rows: &[Vec<String>],
+    close_polygon: bool,
+    angle_unit: survey::AngleUnit,
+) -> Result<(String, survey::Boundary), String> {
+    let mut csv = String::from(match angle_unit {
+        survey::AngleUnit::DmsBearings => TABLE_HEADER,
+        survey::AngleUnit::Gons => GONS_TABLE_HEADER,
+    });
     let mut segment_count = 0usize;
 
     for (index, raw_row) in rows.iter().enumerate() {
         let cell = |col: usize| raw_row.get(col).map(|s| s.trim()).unwrap_or("");
-        let distance = cell(0);
-        let ns_raw = cell(1);
-        let deg_raw = cell(2);
-        let min_raw = cell(3);
-        let sec_raw = cell(4);
-        let ew_raw = cell(5);
-        let kind_raw = cell(6);
-        let radius_raw = cell(7);
-        let lr_raw = cell(8);
-
-        let all_default_or_blank = distance.is_empty()
-            && radius_raw.is_empty()
-            && (deg_raw.is_empty() || deg_raw == "0")
-            && (min_raw.is_empty() || min_raw == "0")
-            && (sec_raw.is_empty() || sec_raw == "0");
-        if all_default_or_blank {
-            continue;
-        }
-
         let row_num = index + 1;
-        let dist_num: f64 = distance
-            .parse()
-            .map_err(|_| format!("Row {row_num}: Distance must be a positive number."))?;
-        if !dist_num.is_finite() || dist_num <= 0.0 {
-            return Err(format!("Row {row_num}: Distance must be greater than zero."));
+        match angle_unit {
+            survey::AngleUnit::Gons => {
+                let distance = cell(0);
+                let gons_raw = cell(1);
+                let kind_raw = cell(2);
+                let radius_raw = cell(3);
+                let lr_raw = cell(4);
+
+                let all_default_or_blank = distance.is_empty()
+                    && radius_raw.is_empty()
+                    && (gons_raw.is_empty() || gons_raw == "0" || gons_raw == "0.0000");
+                if all_default_or_blank {
+                    continue;
+                }
+                let dist_num: f64 = distance
+                    .parse()
+                    .map_err(|_| format!("Row {row_num}: Distance must be a positive number."))?;
+                if !dist_num.is_finite() || dist_num <= 0.0 {
+                    return Err(format!(
+                        "Row {row_num}: Distance must be greater than zero."
+                    ));
+                }
+                let gons_text = if gons_raw.is_empty() { "0.0000" } else { gons_raw };
+                let gons = survey::parse_gon(gons_text)
+                    .map_err(|msg| format!("Row {row_num}: {msg}"))?;
+                let gons_formatted = format_gons_cell(gons);
+                let kind = match kind_raw.to_uppercase().as_str() {
+                    "" | "LINE" | "LINEA" | "LÍNEA" => "Line",
+                    "ARC" | "ARCO" => "Arc",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: Type must be Line or Arc (found '{other}')."
+                        ))
+                    }
+                };
+                let lr = match lr_raw.to_uppercase().as_str() {
+                    "" | "R" | "D" => "R",
+                    "L" | "I" => "L",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: L/R must be R or L (found '{other}')."
+                        ))
+                    }
+                };
+                let radius = if kind == "Arc" { radius_raw } else { "" };
+                let line = [distance, gons_formatted.as_str(), kind, radius, lr]
+                    .into_iter()
+                    .map(csv_escape_field)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                csv.push_str(&line);
+                csv.push('\n');
+                segment_count += 1;
+            }
+            survey::AngleUnit::DmsBearings => {
+                let distance = cell(0);
+                let ns_raw = cell(1);
+                let deg_raw = cell(2);
+                let min_raw = cell(3);
+                let sec_raw = cell(4);
+                let ew_raw = cell(5);
+                let kind_raw = cell(6);
+                let radius_raw = cell(7);
+                let lr_raw = cell(8);
+
+                let all_default_or_blank = distance.is_empty()
+                    && radius_raw.is_empty()
+                    && (deg_raw.is_empty() || deg_raw == "0")
+                    && (min_raw.is_empty() || min_raw == "0")
+                    && (sec_raw.is_empty() || sec_raw == "0");
+                if all_default_or_blank {
+                    continue;
+                }
+
+                let dist_num: f64 = distance
+                    .parse()
+                    .map_err(|_| format!("Row {row_num}: Distance must be a positive number."))?;
+                if !dist_num.is_finite() || dist_num <= 0.0 {
+                    return Err(format!(
+                        "Row {row_num}: Distance must be greater than zero."
+                    ));
+                }
+
+                let ns = match ns_raw.to_uppercase().as_str() {
+                    "" | "N" => "N",
+                    "S" => "S",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: N/S must be N or S (found '{other}')."
+                        ))
+                    }
+                };
+                let ew = match ew_raw.to_uppercase().as_str() {
+                    "" | "E" => "E",
+                    "W" | "O" => "W",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: E/W must be E, W, or O (found '{other}')."
+                        ))
+                    }
+                };
+                let kind = match kind_raw.to_uppercase().as_str() {
+                    "" | "LINE" | "LINEA" | "LÍNEA" => "Line",
+                    "ARC" | "ARCO" => "Arc",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: Type must be Line or Arc (found '{other}')."
+                        ))
+                    }
+                };
+                let lr = match lr_raw.to_uppercase().as_str() {
+                    "" | "R" | "D" => "R",
+                    "L" | "I" => "L",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: L/R must be R or L (found '{other}')."
+                        ))
+                    }
+                };
+                let deg = if deg_raw.is_empty() { "0" } else { deg_raw };
+                let min = if min_raw.is_empty() { "0" } else { min_raw };
+                let sec = if sec_raw.is_empty() { "0" } else { sec_raw };
+                let bearing = format!("{deg}° {min}' {sec}\"");
+                let radius = if kind == "Arc" { radius_raw } else { "" };
+
+                let line = [distance, ns, &bearing, ew, kind, radius, lr]
+                    .into_iter()
+                    .map(csv_escape_field)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                csv.push_str(&line);
+                csv.push('\n');
+                segment_count += 1;
+            }
         }
-
-        let ns = match ns_raw.to_uppercase().as_str() {
-            "" | "N" => "N",
-            "S" => "S",
-            other => return Err(format!("Row {row_num}: N/S must be N or S (found '{other}').")),
-        };
-        let ew = match ew_raw.to_uppercase().as_str() {
-            "" | "E" => "E",
-            "W" | "O" => "W",
-            other => {
-                return Err(format!(
-                    "Row {row_num}: E/W must be E, W, or O (found '{other}')."
-                ))
-            }
-        };
-        let kind = match kind_raw.to_uppercase().as_str() {
-            "" | "LINE" | "LINEA" | "LÍNEA" => "Line",
-            "ARC" | "ARCO" => "Arc",
-            other => {
-                return Err(format!(
-                    "Row {row_num}: Type must be Line or Arc (found '{other}')."
-                ))
-            }
-        };
-        let lr = match lr_raw.to_uppercase().as_str() {
-            "" | "R" | "D" => "R",
-            "L" | "I" => "L",
-            other => {
-                return Err(format!(
-                    "Row {row_num}: L/R must be R or L (found '{other}')."
-                ))
-            }
-        };
-        let deg = if deg_raw.is_empty() { "0" } else { deg_raw };
-        let min = if min_raw.is_empty() { "0" } else { min_raw };
-        let sec = if sec_raw.is_empty() { "0" } else { sec_raw };
-        let bearing = format!("{deg}° {min}' {sec}\"");
-        let radius = if kind == "Arc" { radius_raw } else { "" };
-
-        let line = [distance, ns, &bearing, ew, kind, radius, lr]
-            .into_iter()
-            .map(csv_escape_field)
-            .collect::<Vec<_>>()
-            .join(",");
-        csv.push_str(&line);
-        csv.push('\n');
-        segment_count += 1;
     }
 
     if segment_count == 0 {
         return Err("Enter at least one property-line segment.".to_string());
     }
     if close_polygon {
-        csv.push_str(",,,,Close,,\n");
+        match angle_unit {
+            survey::AngleUnit::DmsBearings => csv.push_str(",,,,Close,,\n"),
+            survey::AngleUnit::Gons => csv.push_str(",,Close,,\n"),
+        }
     }
 
     let boundary = survey::from_csv(&csv)?;
@@ -1052,6 +1454,7 @@ fn build_table_dialog(
     title: &str,
     rows: &[Vec<String>],
     close_polygon: bool,
+    angle_unit: survey::AngleUnit,
     error: Option<&str>,
 ) -> DialogDef {
     let mut dialog = DialogDef::new(title)
@@ -1064,11 +1467,9 @@ fn build_table_dialog(
             align_h: None,
         }));
     }
-    dialog = dialog
-        .with_row(DialogRow::single(DialogControl::Table {
-            id: DIALOG_TABLE_ID.to_string(),
-            label: Some("Survey Segments".to_string()),
-            headers: vec![
+    let (headers, help_text) = match angle_unit {
+        survey::AngleUnit::DmsBearings => (
+            vec![
                 "Distance".to_string(),
                 "N/S".to_string(),
                 "Deg".to_string(),
@@ -1079,6 +1480,30 @@ fn build_table_dialog(
                 "Radius".to_string(),
                 "L/R".to_string(),
             ],
+            "Bearings: DMS 0°–90° from true North (+Y) toward E/W (O = W). Type: Line or Arc (enter Radius and R/L; empty cells default to N, 0° 0' 0\", E, Line, R).",
+        ),
+        survey::AngleUnit::Gons => (
+            vec![
+                "Distance".to_string(),
+                "Gons (0-400)".to_string(),
+                "Type".to_string(),
+                "Radius".to_string(),
+                "L/R".to_string(),
+            ],
+            "Angles: GONS 0.0000–400.0000 clockwise from true North (+Y; 100.0000 = E, 200.0000 = S, 300.0000 = W). Type: Line or Arc (enter Radius and R/L).",
+        ),
+    };
+    dialog = dialog
+        .with_row(DialogRow::single(DialogControl::Choice {
+            id: DIALOG_ANGLE_UNIT_ID.to_string(),
+            label: "Angle unit".to_string(),
+            options: survey::AngleUnit::dialog_options(),
+            default_index: angle_unit.choice_index(),
+        }))
+        .with_row(DialogRow::single(DialogControl::Table {
+            id: DIALOG_TABLE_ID.to_string(),
+            label: Some("Survey Segments".to_string()),
+            headers,
             rows: rows.to_vec(),
             allow_add: true,
             allow_delete: true,
@@ -1089,11 +1514,41 @@ fn build_table_dialog(
             default: close_polygon,
         }))
         .with_row(DialogRow::single(DialogControl::InfoText {
-            text: "Bearings: DMS 0°–90° from true North (+Y) toward E/W (O = W). Type: Line or Arc (enter Radius and R/L; empty cells default to N, 0° 0' 0\", E, Line, R)."
-                .to_string(),
+            text: help_text.to_string(),
             align_h: None,
         }));
     dialog
+}
+
+fn handle_table_dialog_action(
+    event: DialogEvent,
+    rows: &mut Vec<Vec<String>>,
+    close_polygon: &mut bool,
+    angle_unit: &mut survey::AngleUnit,
+    shared_unit: &Arc<Mutex<survey::AngleUnit>>,
+    title: &str,
+    error: Option<&str>,
+) -> DialogActionResponse {
+    if event.control_id != DIALOG_ANGLE_UNIT_ID {
+        return DialogActionResponse::None;
+    }
+    let next_unit = match event.value {
+        Some(DialogValue::Choice { index, .. }) => survey::AngleUnit::from_choice_index(index),
+        _ => extract_angle_unit(&event.current_values, *angle_unit),
+    };
+    let (live_rows, live_close) =
+        extract_dialog_table_and_close(&event.current_values, rows, *close_polygon);
+    *close_polygon = live_close;
+    *rows = convert_dialog_rows(&live_rows, *angle_unit, next_unit);
+    *angle_unit = next_unit;
+    set_shared_angle_unit(shared_unit, next_unit);
+    DialogActionResponse::ReplaceDialog(Box::new(build_table_dialog(
+        title,
+        rows,
+        *close_polygon,
+        *angle_unit,
+        error,
+    )))
 }
 
 fn arc_preview_wire(from: [f64; 3], to: [f64; 3], bulge: f64) -> PreviewWire {
@@ -1139,6 +1594,7 @@ enum PlacementState {
     Editing {
         rows: Vec<Vec<String>>,
         close_polygon: bool,
+        angle_unit: survey::AngleUnit,
         error: Option<String>,
     },
     Ready {
@@ -1148,21 +1604,28 @@ enum PlacementState {
     Canceled,
 }
 
-fn new_place_boundary(initial: &str, layer: String) -> PlaceBoundary {
-    let (rows, close_polygon) = csv_to_dialog_rows(initial);
+fn new_place_boundary(
+    initial: &str,
+    layer: String,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
+) -> PlaceBoundary {
+    let (angle_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(initial);
     PlaceBoundary {
         state: PlacementState::Editing {
             rows,
             close_polygon,
+            angle_unit,
             error: None,
         },
         layer,
+        shared_unit,
     }
 }
 
 struct PlaceBoundary {
     state: PlacementState,
     layer: String,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
 impl InteractiveCommand for PlaceBoundary {
@@ -1184,15 +1647,38 @@ impl InteractiveCommand for PlaceBoundary {
             PlacementState::Editing {
                 rows,
                 close_polygon,
+                angle_unit,
                 error,
             } => Some(build_table_dialog(
                 "New Property Line",
                 rows,
                 *close_polygon,
+                *angle_unit,
                 error.as_deref(),
             )),
             PlacementState::Ready { .. } | PlacementState::Canceled => None,
         }
+    }
+
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        let PlacementState::Editing {
+            rows,
+            close_polygon,
+            angle_unit,
+            error,
+        } = &mut self.state
+        else {
+            return DialogActionResponse::None;
+        };
+        handle_table_dialog_action(
+            event,
+            rows,
+            close_polygon,
+            angle_unit,
+            &self.shared_unit,
+            "New Property Line",
+            error.as_deref(),
+        )
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
@@ -1202,17 +1688,21 @@ impl InteractiveCommand for PlaceBoundary {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
-                let (fallback_rows, fallback_close) = match &self.state {
+                let (fallback_rows, fallback_close, current_unit) = match &self.state {
                     PlacementState::Editing {
                         rows,
                         close_polygon,
+                        angle_unit,
                         ..
-                    } => (rows.as_slice(), *close_polygon),
-                    _ => (&[][..], false),
+                    } => (rows.as_slice(), *close_polygon, *angle_unit),
+                    _ => (&[][..], false, survey::AngleUnit::DmsBearings),
                 };
-                let (rows, close_polygon) =
+                let next_unit = extract_angle_unit(&values, current_unit);
+                set_shared_angle_unit(&self.shared_unit, next_unit);
+                let (raw_rows, close_polygon) =
                     extract_dialog_table_and_close(&values, fallback_rows, fallback_close);
-                match dialog_rows_to_boundary(&rows, close_polygon) {
+                let rows = convert_dialog_rows(&raw_rows, current_unit, next_unit);
+                match dialog_rows_to_boundary_with_unit(&rows, close_polygon, next_unit) {
                     Ok((table_csv, boundary)) => {
                         self.state = PlacementState::Ready {
                             boundary,
@@ -1224,6 +1714,7 @@ impl InteractiveCommand for PlaceBoundary {
                         self.state = PlacementState::Editing {
                             rows,
                             close_polygon,
+                            angle_unit: next_unit,
                             error: Some(err),
                         };
                         CommandStep::NeedPoint
@@ -1268,9 +1759,11 @@ struct EditBoundary {
     origin: [f64; 3],
     rows: Vec<Vec<String>>,
     close_polygon: bool,
+    angle_unit: survey::AngleUnit,
     error: Option<String>,
     active: bool,
     pending_edit: Arc<Mutex<Option<PendingEdit>>>,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
 impl InteractiveCommand for EditBoundary {
@@ -1284,11 +1777,27 @@ impl InteractiveCommand for EditBoundary {
                 "Edit Property Line",
                 &self.rows,
                 self.close_polygon,
+                self.angle_unit,
                 self.error.as_deref(),
             ))
         } else {
             None
         }
+    }
+
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        if !self.active {
+            return DialogActionResponse::None;
+        }
+        handle_table_dialog_action(
+            event,
+            &mut self.rows,
+            &mut self.close_polygon,
+            &mut self.angle_unit,
+            &self.shared_unit,
+            "Edit Property Line",
+            self.error.as_deref(),
+        )
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
@@ -1298,11 +1807,18 @@ impl InteractiveCommand for EditBoundary {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
-                let (rows, close_polygon) =
+                let next_unit = extract_angle_unit(&values, self.angle_unit);
+                set_shared_angle_unit(&self.shared_unit, next_unit);
+                let (raw_rows, close_polygon) =
                     extract_dialog_table_and_close(&values, &self.rows, self.close_polygon);
-                self.rows = rows;
+                self.rows = convert_dialog_rows(&raw_rows, self.angle_unit, next_unit);
+                self.angle_unit = next_unit;
                 self.close_polygon = close_polygon;
-                match dialog_rows_to_boundary(&self.rows, self.close_polygon) {
+                match dialog_rows_to_boundary_with_unit(
+                    &self.rows,
+                    self.close_polygon,
+                    self.angle_unit,
+                ) {
                     Ok((table_csv, boundary)) => {
                         self.error = None;
                         self.active = false;
@@ -1339,13 +1855,21 @@ enum CreationModeState {
 
 struct ChooseCreationModeCommand {
     layer: String,
+    angle_unit: survey::AngleUnit,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
     state: CreationModeState,
 }
 
 impl ChooseCreationModeCommand {
-    fn new(layer: String) -> Self {
+    fn new(
+        layer: String,
+        angle_unit: survey::AngleUnit,
+        shared_unit: Arc<Mutex<survey::AngleUnit>>,
+    ) -> Self {
         Self {
             layer,
+            angle_unit,
+            shared_unit,
             state: CreationModeState::Choosing,
         }
     }
@@ -1368,7 +1892,7 @@ impl InteractiveCommand for ChooseCreationModeCommand {
         match &self.state {
             CreationModeState::Choosing => Some(
                 DialogDef::new("Create Property Line")
-                    .width(460.0)
+                    .width(480.0)
                     .submit_label("Continue")
                     .cancel_label("Cancel")
                     .with_control(DialogControl::InfoText {
@@ -1384,12 +1908,25 @@ impl InteractiveCommand for ChooseCreationModeCommand {
                             "Create rectangle (2 corners)".to_string(),
                         ],
                         default_index: 0,
+                    })
+                    .with_control(DialogControl::Choice {
+                        id: DIALOG_ANGLE_UNIT_ID.to_string(),
+                        label: "Angle unit".to_string(),
+                        options: survey::AngleUnit::dialog_options(),
+                        default_index: self.angle_unit.choice_index(),
                     }),
             ),
             CreationModeState::Table(cmd) => cmd.modal_dialog(),
             CreationModeState::Sketch(cmd) => cmd.modal_dialog(),
             CreationModeState::Rectangle(cmd) => cmd.modal_dialog(),
             CreationModeState::Done => None,
+        }
+    }
+
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        match &mut self.state {
+            CreationModeState::Table(cmd) => cmd.on_dialog_action(event),
+            _ => DialogActionResponse::None,
         }
     }
 
@@ -1401,27 +1938,37 @@ impl InteractiveCommand for ChooseCreationModeCommand {
                     CommandStep::Cancel
                 }
                 DialogResponse::Submitted(values) => {
+                    let unit = extract_angle_unit(&values, self.angle_unit);
+                    self.angle_unit = unit;
+                    set_shared_angle_unit(&self.shared_unit, unit);
                     let idx = match values.get("mode") {
                         Some(DialogValue::Choice { index, .. }) => *index,
                         _ => 0,
                     };
                     match idx {
                         0 => {
+                            let header = match unit {
+                                survey::AngleUnit::DmsBearings => TABLE_HEADER,
+                                survey::AngleUnit::Gons => GONS_TABLE_HEADER,
+                            };
                             self.state = CreationModeState::Table(new_place_boundary(
-                                TABLE_HEADER,
+                                header,
                                 self.layer.clone(),
+                                Arc::clone(&self.shared_unit),
                             ));
                             CommandStep::NeedPoint
                         }
                         1 => {
                             self.state = CreationModeState::Sketch(SketchBoundary::new(
                                 self.layer.clone(),
+                                unit,
                             ));
                             CommandStep::NeedPoint
                         }
                         _ => {
                             self.state = CreationModeState::Rectangle(SketchRectBoundary::new(
                                 self.layer.clone(),
+                                unit,
                             ));
                             CommandStep::NeedPoint
                         }
@@ -1468,14 +2015,16 @@ struct SketchBoundary {
     vertices: Vec<[f64; 3]>,
     cursor: Option<[f64; 3]>,
     layer: String,
+    angle_unit: survey::AngleUnit,
 }
 
 impl SketchBoundary {
-    fn new(layer: String) -> Self {
+    fn new(layer: String, angle_unit: survey::AngleUnit) -> Self {
         Self {
             vertices: Vec::new(),
             cursor: None,
             layer,
+            angle_unit,
         }
     }
 
@@ -1485,7 +2034,7 @@ impl SketchBoundary {
         }
         let bulges = vec![0.0; self.vertices.len()];
         let boundary = survey::boundary_from_points(&self.vertices, &bulges, closed);
-        let csv = table_from_polyline(&self.vertices, &bulges, closed);
+        let csv = table_from_polyline_with_unit(&self.vertices, &bulges, closed, self.angle_unit);
         let polyline = make_property_polyline(self.vertices[0], &boundary, &self.layer, &csv);
         CommandStep::CommitAndEnd(EntityType::LwPolyline(polyline))
     }
@@ -1504,9 +2053,10 @@ impl InteractiveCommand for SketchBoundary {
             if dist <= 1.0e-6 {
                 None
             } else {
-                let bearing = survey::format_quadrant_bearing(
+                let bearing = survey::format_direction(
                     dx,
                     dy,
+                    self.angle_unit,
                     survey::BearingFormat::Spaced,
                 );
                 Some(format!(" [{bearing}, {dist:.2}]"))
@@ -1596,14 +2146,16 @@ struct SketchRectBoundary {
     first: Option<[f64; 3]>,
     cursor: Option<[f64; 3]>,
     layer: String,
+    angle_unit: survey::AngleUnit,
 }
 
 impl SketchRectBoundary {
-    fn new(layer: String) -> Self {
+    fn new(layer: String, angle_unit: survey::AngleUnit) -> Self {
         Self {
             first: None,
             cursor: None,
             layer,
+            angle_unit,
         }
     }
 
@@ -1666,7 +2218,7 @@ impl InteractiveCommand for SketchRectBoundary {
         let corners = Self::rect_corners(first, point);
         let bulges = vec![0.0; 4];
         let boundary = survey::boundary_from_points(&corners, &bulges, true);
-        let csv = table_from_polyline(&corners, &bulges, true);
+        let csv = table_from_polyline_with_unit(&corners, &bulges, true, self.angle_unit);
         let polyline = make_property_polyline(corners[0], &boundary, &self.layer, &csv);
         CommandStep::CommitAndEnd(EntityType::LwPolyline(polyline))
     }
@@ -1716,9 +2268,11 @@ impl InteractiveCommand for PickSingleBoundaryCommand {
 struct TagOptionsCommand {
     handle: Handle,
     default_height: f64,
+    angle_unit: survey::AngleUnit,
     error: Option<String>,
     active: bool,
     pending_tag: Arc<Mutex<Option<PendingTagApply>>>,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
 impl InteractiveCommand for TagOptionsCommand {
@@ -1741,6 +2295,12 @@ impl InteractiveCommand for TagOptionsCommand {
             });
         }
         dialog = dialog
+            .with_control(DialogControl::Choice {
+                id: DIALOG_ANGLE_UNIT_ID.to_string(),
+                label: "Angle unit".to_string(),
+                options: survey::AngleUnit::dialog_options(),
+                default_index: self.angle_unit.choice_index(),
+            })
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
                     id: "height".to_string(),
@@ -1804,6 +2364,9 @@ impl InteractiveCommand for TagOptionsCommand {
                 let include_tick = matches!(values.get("tick"), Some(DialogValue::Bool(true)) | None);
                 let replace_existing =
                     matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
+                let angle_unit = extract_angle_unit(&values, self.angle_unit);
+                self.angle_unit = angle_unit;
+                set_shared_angle_unit(&self.shared_unit, angle_unit);
 
                 self.error = None;
                 self.active = false;
@@ -1815,6 +2378,7 @@ impl InteractiveCommand for TagOptionsCommand {
                         unit_suffix,
                         include_tick,
                         replace_existing,
+                        angle_unit,
                     });
                 }
                 CommandStep::Dispatch("PL_APPLY_TAG".to_string())
@@ -1845,7 +2409,9 @@ struct ScheduleTableCommand {
     decimals: usize,
     compact_bearing: bool,
     label_stations: bool,
+    angle_unit: survey::AngleUnit,
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
 impl InteractiveCommand for ScheduleTableCommand {
@@ -1883,6 +2449,12 @@ impl InteractiveCommand for ScheduleTableCommand {
                 label: "Table title".to_string(),
                 default: self.title.clone(),
             })
+            .with_control(DialogControl::Choice {
+                id: DIALOG_ANGLE_UNIT_ID.to_string(),
+                label: "Angle unit".to_string(),
+                options: survey::AngleUnit::dialog_options(),
+                default_index: self.angle_unit.choice_index(),
+            })
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
                     id: "height".to_string(),
@@ -1903,7 +2475,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             ]))
             .with_control(DialogControl::Checkbox {
                 id: "compact".to_string(),
-                label: "Compact bearing format (e.g. S68°49'18\"E)".to_string(),
+                label: "Compact format (e.g. S68°49'18\"E / 125.4321g)".to_string(),
                 default: true,
             })
             .with_control(DialogControl::Checkbox {
@@ -1945,6 +2517,8 @@ impl InteractiveCommand for ScheduleTableCommand {
                     matches!(values.get("compact"), Some(DialogValue::Bool(true)) | None);
                 self.label_stations =
                     matches!(values.get("stations"), Some(DialogValue::Bool(true)) | None);
+                self.angle_unit = extract_angle_unit(&values, self.angle_unit);
+                set_shared_angle_unit(&self.shared_unit, self.angle_unit);
                 self.error = None;
                 self.stage = ScheduleTableStage::PlacePoint;
                 CommandStep::NeedPoint
@@ -1962,6 +2536,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             self.text_height,
             self.decimals,
             self.compact_bearing,
+            self.angle_unit,
         );
         drafting::table_preview_wires(point, &col_widths, &row_heights)
     }
@@ -1980,6 +2555,7 @@ impl InteractiveCommand for ScheduleTableCommand {
                 decimals: self.decimals,
                 compact_bearing: self.compact_bearing,
                 label_stations: self.label_stations,
+                angle_unit: self.angle_unit,
             });
         }
         CommandStep::Dispatch("PL_APPLY_TABLE".to_string())
@@ -2173,8 +2749,22 @@ struct NorthArrowCommand {
     stage: NorthArrowStage,
     scale: f64,
     rotation_deg: f64,
+    angle_unit: survey::AngleUnit,
     error: Option<String>,
     pending_north: Arc<Mutex<Option<PendingNorthApply>>>,
+    shared_unit: Arc<Mutex<survey::AngleUnit>>,
+}
+
+impl NorthArrowCommand {
+    fn rotation_display_value(&self) -> f64 {
+        match self.angle_unit {
+            survey::AngleUnit::DmsBearings => self.rotation_deg,
+            survey::AngleUnit::Gons => {
+                let g = self.rotation_deg * (400.0 / 360.0);
+                (g * 10_000.0).round() / 10_000.0
+            }
+        }
+    }
 }
 
 impl InteractiveCommand for NorthArrowCommand {
@@ -2195,7 +2785,7 @@ impl InteractiveCommand for NorthArrowCommand {
             return None;
         }
         let mut dialog = DialogDef::new("Property Line North Arrow")
-            .width(440.0)
+            .width(460.0)
             .submit_label("Place North")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -2204,13 +2794,26 @@ impl InteractiveCommand for NorthArrowCommand {
                 align_h: None,
             });
         }
+        let (rot_label, rot_min, rot_max, rot_step) = match self.angle_unit {
+            survey::AngleUnit::DmsBearings => ("Rotation (degrees, CCW)", -360.0, 360.0, 5.0),
+            survey::AngleUnit::Gons => ("Rotation (gons 0–400, CCW)", -400.0, 400.0, 5.0),
+        };
         dialog = dialog
             .with_control(DialogControl::InfoText {
                 text: format!(
-                    "Inserts CAD block '{}' on the Property Line layer. Rotation 0° points North (+Y).",
+                    "Inserts CAD block '{}' on the Property Line layer. Rotation 0 points North (+Y).",
                     drafting::NORTH_BLOCK_NAME
                 ),
                 align_h: None,
+            })
+            .with_control(DialogControl::Choice {
+                id: DIALOG_ANGLE_UNIT_ID.to_string(),
+                label: "Angle unit".to_string(),
+                options: vec![
+                    "Degrees (0°–360°)".to_string(),
+                    "GONS (0–400 gon, 4 decimals)".to_string(),
+                ],
+                default_index: self.angle_unit.choice_index(),
             })
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
@@ -2223,14 +2826,43 @@ impl InteractiveCommand for NorthArrowCommand {
                 },
                 DialogControl::Number {
                     id: "rotation".to_string(),
-                    label: "Rotation (degrees, CCW)".to_string(),
-                    default: self.rotation_deg,
-                    min: Some(-360.0),
-                    max: Some(360.0),
-                    step: Some(5.0),
+                    label: rot_label.to_string(),
+                    default: self.rotation_display_value(),
+                    min: Some(rot_min),
+                    max: Some(rot_max),
+                    step: Some(rot_step),
                 },
             ]));
         Some(dialog)
+    }
+
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        if self.stage != NorthArrowStage::Dialog || event.control_id != DIALOG_ANGLE_UNIT_ID {
+            return DialogActionResponse::None;
+        }
+        if let Some(DialogValue::Number(s)) = event.current_values.get("scale") {
+            if s.is_finite() && *s > 0.0 {
+                self.scale = *s;
+            }
+        }
+        if let Some(DialogValue::Number(r)) = event.current_values.get("rotation") {
+            if r.is_finite() {
+                self.rotation_deg = match self.angle_unit {
+                    survey::AngleUnit::DmsBearings => *r,
+                    survey::AngleUnit::Gons => *r * (360.0 / 400.0),
+                };
+            }
+        }
+        let next_unit = match event.value {
+            Some(DialogValue::Choice { index, .. }) => survey::AngleUnit::from_choice_index(index),
+            _ => extract_angle_unit(&event.current_values, self.angle_unit),
+        };
+        self.angle_unit = next_unit;
+        set_shared_angle_unit(&self.shared_unit, next_unit);
+        match self.modal_dialog() {
+            Some(def) => DialogActionResponse::ReplaceDialog(Box::new(def)),
+            None => DialogActionResponse::None,
+        }
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
@@ -2247,15 +2879,21 @@ impl InteractiveCommand for NorthArrowCommand {
                         return CommandStep::NeedPoint;
                     }
                 };
-                let rotation_deg = match values.get("rotation") {
+                let unit = extract_angle_unit(&values, self.angle_unit);
+                let rotation_raw = match values.get("rotation") {
                     Some(DialogValue::Number(v)) if v.is_finite() => *v,
                     _ => {
-                        self.error = Some("Rotation must be a valid angle in degrees.".to_string());
+                        self.error = Some("Rotation must be a valid angle.".to_string());
                         return CommandStep::NeedPoint;
                     }
                 };
+                self.angle_unit = unit;
+                set_shared_angle_unit(&self.shared_unit, unit);
                 self.scale = scale;
-                self.rotation_deg = rotation_deg;
+                self.rotation_deg = match unit {
+                    survey::AngleUnit::DmsBearings => rotation_raw,
+                    survey::AngleUnit::Gons => rotation_raw * (360.0 / 400.0),
+                };
                 self.error = None;
                 self.stage = NorthArrowStage::PlacePoint;
                 CommandStep::NeedPoint
@@ -2408,9 +3046,11 @@ mod existing_polyline_tests {
             origin: [1.0, 2.0, 0.0],
             rows,
             close_polygon,
+            angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             active: true,
             pending_edit: Arc::clone(&pending),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
         };
         assert!(cmd.modal_dialog().is_some());
 
@@ -2439,9 +3079,11 @@ mod existing_polyline_tests {
             state: PlacementState::Editing {
                 rows,
                 close_polygon,
+                angle_unit: survey::AngleUnit::DmsBearings,
                 error: None,
             },
             layer: "PROP".to_string(),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
         };
         assert!(cmd.modal_dialog().is_some());
 
@@ -2506,7 +3148,10 @@ mod existing_polyline_tests {
 
     #[test]
     fn sketch_mode_previews_and_closes_on_start_or_enter() {
-        let mut sketch = SketchBoundary::new("Property Line".to_string());
+        let mut sketch = SketchBoundary::new(
+            "Property Line".to_string(),
+            survey::AngleUnit::DmsBearings,
+        );
         assert!(matches!(sketch.on_point([0.0, 0.0, 0.0]), CommandStep::NeedPoint));
         assert!(matches!(sketch.on_point([13.5, 0.0, 0.0]), CommandStep::NeedPoint));
         assert_eq!(sketch.on_cursor_move([13.5, -18.7, 0.0]).len(), 3);
@@ -2524,7 +3169,10 @@ mod existing_polyline_tests {
         assert!(read_table(poly.common.extended_data.get_record(XDATA_APP)).is_some());
 
         // Enter also closes when >= 3 vertices
-        let mut sketch2 = SketchBoundary::new("Property Line".to_string());
+        let mut sketch2 = SketchBoundary::new(
+            "Property Line".to_string(),
+            survey::AngleUnit::DmsBearings,
+        );
         sketch2.on_point([0.0, 0.0, 0.0]);
         sketch2.on_point([10.0, 0.0, 0.0]);
         sketch2.on_point([10.0, 10.0, 0.0]);
@@ -2537,7 +3185,10 @@ mod existing_polyline_tests {
 
     #[test]
     fn sketch_rect_creates_closed_rectangle_with_xdata() {
-        let mut rect = SketchRectBoundary::new("Property Line".to_string());
+        let mut rect = SketchRectBoundary::new(
+            "Property Line".to_string(),
+            survey::AngleUnit::DmsBearings,
+        );
         assert!(matches!(rect.on_point([0.0, 0.0, 0.0]), CommandStep::NeedPoint));
         assert_eq!(rect.on_cursor_move([13.5, -18.7, 0.0]).len(), 4);
         let CommandStep::CommitAndEnd(EntityType::LwPolyline(poly)) =
@@ -2601,6 +3252,7 @@ mod existing_polyline_tests {
             2,
             "m",
             true,
+            survey::AngleUnit::DmsBearings,
         );
         assert_eq!(tag_entities.len(), 8);
         assert!(tag_entities
@@ -2620,6 +3272,7 @@ mod existing_polyline_tests {
             0.5,
             2,
             true,
+            survey::AngleUnit::DmsBearings,
             None,
         );
         assert_eq!(table.rows.len(), 6);
@@ -2689,8 +3342,12 @@ mod existing_polyline_tests {
         assert!(!command_ids.contains(&"PL_PICK_LINES"));
 
         // First run: sketch mode
-        let mut chooser_sketch =
-            ChooseCreationModeCommand::new(drafting::DEFAULT_PROPERTY_LINE_LAYER.to_string());
+        let shared_unit = Arc::new(Mutex::new(survey::AngleUnit::DmsBearings));
+        let mut chooser_sketch = ChooseCreationModeCommand::new(
+            drafting::DEFAULT_PROPERTY_LINE_LAYER.to_string(),
+            survey::AngleUnit::DmsBearings,
+            Arc::clone(&shared_unit),
+        );
         let first_dlg = chooser_sketch.modal_dialog().expect("chooser dialog");
         assert!(matches!(
             &first_dlg.rows[1].controls[0],
@@ -2710,8 +3367,11 @@ mod existing_polyline_tests {
         assert!(matches!(chooser_sketch.on_point([0.0, 0.0, 0.0]), CommandStep::NeedPoint));
 
         // Subsequent run: bearings & distances opens directly in-command without Dispatch
-        let mut chooser_table =
-            ChooseCreationModeCommand::new(drafting::DEFAULT_PROPERTY_LINE_LAYER.to_string());
+        let mut chooser_table = ChooseCreationModeCommand::new(
+            drafting::DEFAULT_PROPERTY_LINE_LAYER.to_string(),
+            survey::AngleUnit::DmsBearings,
+            Arc::clone(&shared_unit),
+        );
         let mut tmode = HashMap::new();
         tmode.insert(
             "mode".to_string(),
@@ -2730,12 +3390,14 @@ mod existing_polyline_tests {
         let mut tag_cmd = TagOptionsCommand {
             handle: Handle::new(10),
             default_height: 0.5,
+            angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             active: true,
             pending_tag: Arc::clone(&pending_tag),
+            shared_unit: Arc::clone(&shared_unit),
         };
         let tag_dlg = tag_cmd.modal_dialog().expect("tag dialog");
-        assert_eq!(tag_dlg.rows.len(), 3);
+        assert_eq!(tag_dlg.rows.len(), 4);
         assert_eq!(tag_dlg.submit_label, "Apply Tags");
         assert_eq!(tag_dlg.cancel_label, "Cancel");
 
@@ -2793,8 +3455,10 @@ mod existing_polyline_tests {
             stage: NorthArrowStage::Dialog,
             scale: 1.0,
             rotation_deg: 0.0,
+            angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             pending_north: Arc::clone(&pending_north),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
         };
         let dlg = north_cmd.modal_dialog().expect("north dialog");
         assert_eq!(dlg.title, "Property Line North Arrow");
@@ -2829,5 +3493,148 @@ mod existing_polyline_tests {
             matches!(item, RibbonItem::LargeTool(t) if t.id == "PL_NORTH" && matches!(t.icon, IconKind::Svg(_)))
         });
         assert!(has_north_svg);
+    }
+
+    #[test]
+    fn gons_0_to_400_with_4_decimals_end_to_end() {
+        // 1. PlaceBoundary switches live from DMS to GONS via on_dialog_action, keeping & converting rows.
+        let shared_unit = Arc::new(Mutex::new(survey::AngleUnit::DmsBearings));
+        let mut place = new_place_boundary(
+            TABLE_HEADER,
+            "Property Line".to_string(),
+            Arc::clone(&shared_unit),
+        );
+        let mut cur_vals = HashMap::new();
+        cur_vals.insert(
+            DIALOG_TABLE_ID.to_string(),
+            DialogValue::Table(vec![
+                vec!["20".into(), "N".into(), "90".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into()],
+                vec!["15".into(), "S".into(), "0".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into()],
+            ]),
+        );
+        cur_vals.insert(DIALOG_CLOSE_ID.to_string(), DialogValue::Bool(true));
+        let action_resp = place.on_dialog_action(DialogEvent {
+            control_id: DIALOG_ANGLE_UNIT_ID.to_string(),
+            action: "change".to_string(),
+            value: Some(DialogValue::Choice {
+                index: 1,
+                text: survey::AngleUnit::dialog_options()[1].clone(),
+            }),
+            current_values: cur_vals,
+        });
+        let DialogActionResponse::ReplaceDialog(replaced) = action_resp else {
+            panic!("expected ReplaceDialog on angle unit change");
+        };
+        let DialogControl::Table { headers, rows, .. } = &replaced.rows[1].controls[0] else {
+            panic!("expected Table control");
+        };
+        assert_eq!(headers, &vec!["Distance", "Gons (0-400)", "Type", "Radius", "L/R"]);
+        assert_eq!(rows[0][1], "100.0000");
+        assert_eq!(rows[1][1], "200.0000");
+
+        // Submit 4-decimal GONS values and close to form a 20x15 rectangle.
+        let mut gons_submit = HashMap::new();
+        gons_submit.insert(
+            DIALOG_ANGLE_UNIT_ID.to_string(),
+            DialogValue::Choice {
+                index: 1,
+                text: survey::AngleUnit::dialog_options()[1].clone(),
+            },
+        );
+        gons_submit.insert(
+            DIALOG_TABLE_ID.to_string(),
+            DialogValue::Table(vec![
+                vec!["20".into(), "100.0000".into(), "Line".into(), "".into(), "R".into()],
+                vec!["15".into(), "200.0000".into(), "Line".into(), "".into(), "R".into()],
+                vec!["20".into(), "300.0000".into(), "Line".into(), "".into(), "R".into()],
+            ]),
+        );
+        gons_submit.insert(DIALOG_CLOSE_ID.to_string(), DialogValue::Bool(true));
+        assert!(matches!(
+            place.on_dialog_response(DialogResponse::Submitted(gons_submit)),
+            CommandStep::NeedPoint
+        ));
+        let CommandStep::CommitAndEnd(EntityType::LwPolyline(poly)) =
+            place.on_point([0.0, 0.0, 0.0])
+        else {
+            panic!("expected committed LwPolyline from GONS table");
+        };
+        let saved_csv = read_table(poly.common.extended_data.get_record(XDATA_APP)).unwrap();
+        assert!(survey::csv_uses_gons(&saved_csv));
+
+        // 2. EditBoundary auto-detects GONS XDATA.
+        let (detected_unit, edit_rows, edit_close) = csv_to_dialog_rows_with_unit(&saved_csv);
+        assert_eq!(detected_unit, survey::AngleUnit::Gons);
+        assert!(edit_close);
+        assert_eq!(edit_rows[0][1], "100.0000");
+
+        // 3. SketchBoundary prompt shows live GONS reading (4 decimals).
+        let mut sketch = SketchBoundary::new("Property Line".to_string(), survey::AngleUnit::Gons);
+        sketch.on_point([0.0, 0.0, 0.0]);
+        sketch.on_cursor_move([10.0, 10.0, 0.0]);
+        assert!(sketch.prompt().contains("50.0000 gon"));
+
+        // 4. Tag segments & schedule table format GONS with 4 decimals.
+        let (pts, bulges, closed) = extract_polyline(&EntityType::LwPolyline(poly)).unwrap();
+        let segments = drafting::extract_segments(&pts, &bulges, closed);
+        let tags = drafting::build_segment_tag_entities(
+            Handle::new(50),
+            &segments,
+            "Property Line",
+            0.5,
+            2,
+            "m",
+            false,
+            survey::AngleUnit::Gons,
+        );
+        let EntityType::MText(first_tag) = &tags[0] else {
+            panic!("expected MText tag");
+        };
+        assert!(first_tag.value.contains("100.0000 gon"));
+
+        let table = drafting::build_bearings_table(
+            Some(Handle::new(50)),
+            &segments,
+            "Rumbos y Distancias",
+            [30.0, 0.0, 0.0],
+            "Property Line",
+            0.5,
+            2,
+            true,
+            survey::AngleUnit::Gons,
+            None,
+        );
+        assert_eq!(table.cell_text(1, 2), Some("Azimut (gon)"));
+        assert_eq!(table.cell_text(2, 2), Some("100.0000g"));
+        assert_eq!(table.cell_text(3, 2), Some("200.0000g"));
+
+        // 5. North arrow converts 100.0000 gons rotation -> 90 degrees.
+        let pending_north = Arc::new(Mutex::new(None));
+        let mut north_gons = NorthArrowCommand {
+            stage: NorthArrowStage::Dialog,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            angle_unit: survey::AngleUnit::Gons,
+            error: None,
+            pending_north: Arc::clone(&pending_north),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::Gons)),
+        };
+        let mut nvals = HashMap::new();
+        nvals.insert(
+            DIALOG_ANGLE_UNIT_ID.to_string(),
+            DialogValue::Choice {
+                index: 1,
+                text: "GONS (0–400 gon, 4 decimals)".to_string(),
+            },
+        );
+        nvals.insert("scale".to_string(), DialogValue::Number(1.0));
+        nvals.insert("rotation".to_string(), DialogValue::Number(100.0));
+        assert!(matches!(
+            north_gons.on_dialog_response(DialogResponse::Submitted(nvals)),
+            CommandStep::NeedPoint
+        ));
+        north_gons.on_point([0.0, 0.0, 0.0]);
+        let queued = pending_north.lock().unwrap().take().unwrap();
+        assert!((queued.rotation_deg - 90.0).abs() < 1.0e-9);
     }
 }

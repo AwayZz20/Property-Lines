@@ -25,6 +25,64 @@ pub enum BearingFormat {
     Compact,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AngleUnit {
+    /// Quadrant bearings in degrees, minutes, and seconds (`0°–90°`, `N/S ... E/W`).
+    #[default]
+    DmsBearings,
+    /// Full-circle clockwise azimuth in gradians / gons (`0.0000–400.0000 gon`, `0` = North, `100` = East).
+    Gons,
+}
+
+impl AngleUnit {
+    pub fn choice_index(self) -> usize {
+        match self {
+            Self::DmsBearings => 0,
+            Self::Gons => 1,
+        }
+    }
+
+    pub fn from_choice_index(index: usize) -> Self {
+        match index {
+            1 => Self::Gons,
+            _ => Self::DmsBearings,
+        }
+    }
+
+    pub fn dialog_options() -> Vec<String> {
+        vec![
+            "Quadrant DMS (0°–90°, N/S E/W)".to_string(),
+            "GONS (0–400 gon, 4 decimals)".to_string(),
+        ]
+    }
+}
+
+/// Converts a planar vector `(dx, dy)` (`+Y` = North `0`, `+X` = East `100`) to azimuth in gons `[0, 400)`.
+pub fn azimuth_gons_from_delta(dx: f64, dy: f64) -> f64 {
+    let az_rad = dx.atan2(dy).rem_euclid(std::f64::consts::TAU);
+    az_rad * (400.0 / std::f64::consts::TAU)
+}
+
+/// Formats a planar vector `(dx, dy)` as a full-circle azimuth in gons (`0–400`) with 4 decimals.
+pub fn format_azimuth_gons(dx: f64, dy: f64, format: BearingFormat) -> String {
+    let gons = azimuth_gons_from_delta(dx, dy);
+    let ten_thousandths = (gons * 10_000.0).round() as u64 % 4_000_000;
+    let whole = ten_thousandths / 10_000;
+    let frac = ten_thousandths % 10_000;
+    match format {
+        BearingFormat::Spaced => format!("{whole}.{frac:04} gon"),
+        BearingFormat::Compact => format!("{whole}.{frac:04}g"),
+    }
+}
+
+/// Formats a planar vector `(dx, dy)` in the requested [`AngleUnit`] and [`BearingFormat`].
+pub fn format_direction(dx: f64, dy: f64, unit: AngleUnit, format: BearingFormat) -> String {
+    match unit {
+        AngleUnit::DmsBearings => format_quadrant_bearing(dx, dy, format),
+        AngleUnit::Gons => format_azimuth_gons(dx, dy, format),
+    }
+}
+
 /// Formats a planar vector `(dx, dy)` as a quadrant bearing in DMS.
 pub fn format_quadrant_bearing(dx: f64, dy: f64, format: BearingFormat) -> String {
     let ns = if dy < 0.0 { 'S' } else { 'N' };
@@ -88,26 +146,75 @@ enum Row {
     Close,
 }
 
+fn is_gons_header(col1: &str) -> bool {
+    matches!(
+        col1,
+        "gon" | "gons" | "azimuth" | "azimuth (gon)" | "azimut" | "acimut" | "gradians"
+    )
+}
+
+/// Returns `true` when the CSV header uses full-circle GONS azimuth (`Distance,Gons,...`).
+pub fn csv_uses_gons(contents: &str) -> bool {
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .flexible(true)
+        .from_reader(contents.as_bytes());
+    let Ok(headers) = reader.headers() else {
+        return false;
+    };
+    let col0 = headers
+        .get(0)
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .to_ascii_lowercase();
+    let col1 = headers.get(1).unwrap_or("").trim().to_ascii_lowercase();
+    col0 == "distance" && is_gons_header(&col1)
+}
+
 pub fn from_csv(contents: &str) -> Result<Boundary, String> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .flexible(true)
         .from_reader(contents.as_bytes());
     let headers = reader.headers().map_err(|e| e.to_string())?;
-    let expected = ["distance", "n/s", "bearing", "e/w", "type", "radius", "l/r"];
-    for (column, name) in expected.iter().enumerate() {
-        let actual = headers
-            .get(column)
-            .unwrap_or("")
-            .trim_start_matches('\u{feff}')
-            .to_ascii_lowercase();
-        if actual != *name {
-            return Err(format!(
-                "Column {}: expected '{}', found '{}'.",
-                column + 1,
-                name,
-                actual
-            ));
+    let col0 = headers
+        .get(0)
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}')
+        .to_ascii_lowercase();
+    let col1 = headers.get(1).unwrap_or("").trim().to_ascii_lowercase();
+    let gons_mode = col0 == "distance" && is_gons_header(&col1);
+
+    if gons_mode {
+        let expected_tail = ["type", "radius", "l/r"];
+        for (offset, name) in expected_tail.iter().enumerate() {
+            let column = offset + 2;
+            let actual = headers.get(column).unwrap_or("").to_ascii_lowercase();
+            if actual != *name {
+                return Err(format!(
+                    "Column {}: expected '{}', found '{}'.",
+                    column + 1,
+                    name,
+                    actual
+                ));
+            }
+        }
+    } else {
+        let expected = ["distance", "n/s", "bearing", "e/w", "type", "radius", "l/r"];
+        for (column, name) in expected.iter().enumerate() {
+            let actual = headers
+                .get(column)
+                .unwrap_or("")
+                .trim_start_matches('\u{feff}')
+                .to_ascii_lowercase();
+            if actual != *name {
+                return Err(format!(
+                    "Column {}: expected '{}', found '{}'.",
+                    column + 1,
+                    name,
+                    actual
+                ));
+            }
         }
     }
 
@@ -118,35 +225,65 @@ pub fn from_csv(contents: &str) -> Result<Boundary, String> {
             continue;
         }
         let field = |n: usize| record.get(n).unwrap_or("").trim();
-        let kind = field(4).to_uppercase();
-        if kind == "CLOSE" || kind == "CERRAR" {
+        let (type_col, radius_col, lr_col) = if gons_mode {
+            (2usize, 3usize, 4usize)
+        } else {
+            (4usize, 5usize, 6usize)
+        };
+        let kind_primary = field(type_col).to_uppercase();
+        let kind_close_alt = if gons_mode {
+            field(4).to_uppercase()
+        } else {
+            String::new()
+        };
+        if kind_primary == "CLOSE"
+            || kind_primary == "CERRAR"
+            || (gons_mode && (kind_close_alt == "CLOSE" || kind_close_alt == "CERRAR"))
+        {
             rows.push(Row::Close);
             continue;
         }
+        let kind = kind_primary;
         if kind != "LINE" && kind != "LINEA" && kind != "LÍNEA"
             && kind != "ARC" && kind != "ARCO" && !kind.is_empty()
         {
-            return Err(format!("Row {}: unknown type '{}'.", index + 2, field(4)));
+            return Err(format!(
+                "Row {}: unknown type '{}'.",
+                index + 2,
+                field(type_col)
+            ));
         }
 
         let distance = parse_positive(field(0), "distance", index + 2)?;
-        let degrees = parse_bearing(field(2))
-            .map_err(|msg| format!("Row {}: {msg}", index + 2))?;
-        let ns = match field(1).to_ascii_uppercase().as_str() {
-            "N" => 1.0,
-            "S" => -1.0,
-            _ => return Err(format!("Row {}: N/S must be N or S.", index + 2)),
+        let (dx, dy) = if gons_mode {
+            let gons = parse_gon(field(1)).map_err(|msg| format!("Row {}: {msg}", index + 2))?;
+            let radians = gons * (std::f64::consts::TAU / 400.0);
+            (distance * radians.sin(), distance * radians.cos())
+        } else if field(1).is_empty()
+            && field(3).is_empty()
+            && looks_like_gons_value(field(2))
+        {
+            let gons = parse_gon(field(2)).map_err(|msg| format!("Row {}: {msg}", index + 2))?;
+            let radians = gons * (std::f64::consts::TAU / 400.0);
+            (distance * radians.sin(), distance * radians.cos())
+        } else {
+            let degrees =
+                parse_bearing(field(2)).map_err(|msg| format!("Row {}: {msg}", index + 2))?;
+            let ns = match field(1).to_ascii_uppercase().as_str() {
+                "N" => 1.0,
+                "S" => -1.0,
+                _ => return Err(format!("Row {}: N/S must be N or S.", index + 2)),
+            };
+            let ew = match field(3).to_ascii_uppercase().as_str() {
+                "E" => 1.0,
+                "W" | "O" => -1.0,
+                _ => return Err(format!("Row {}: E/W must be E or W.", index + 2)),
+            };
+            let radians = degrees.to_radians();
+            (ew * distance * radians.sin(), ns * distance * radians.cos())
         };
-        let ew = match field(3).to_ascii_uppercase().as_str() {
-            "E" => 1.0,
-            "W" | "O" => -1.0,
-            _ => return Err(format!("Row {}: E/W must be E or W.", index + 2)),
-        };
-        let radians = degrees.to_radians();
-        let dx = ew * distance * radians.sin();
-        let dy = ns * distance * radians.cos();
         let bulge = if kind == "ARC" || kind == "ARCO" {
-            let radius = parse_positive(field(5), "radius", index + 2)?;
+            let radius = parse_positive(field(radius_col), "radius", index + 2)?;
             if radius <= distance / 2.0 {
                 return Err(format!(
                     "Row {}: the radius must be greater than half the chord length.",
@@ -154,7 +291,7 @@ pub fn from_csv(contents: &str) -> Result<Boundary, String> {
                 ));
             }
             let theta = 2.0 * (distance / (2.0 * radius)).asin();
-            let sign = match field(6).to_ascii_uppercase().as_str() {
+            let sign = match field(lr_col).to_ascii_uppercase().as_str() {
                 "R" | "D" => 1.0,
                 "L" | "I" => -1.0,
                 _ => return Err(format!("Row {}: L/R must be L or R.", index + 2)),
@@ -252,7 +389,37 @@ fn parse_positive(value: &str, name: &str, row: usize) -> Result<f64, String> {
     Ok(parsed)
 }
 
-fn parse_bearing(value: &str) -> Result<f64, String> {
+fn looks_like_gons_value(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.ends_with("gon")
+        || lower.ends_with("gons")
+        || lower.ends_with("grad")
+        || lower.ends_with("grads")
+        || lower.ends_with('g')
+        || value.trim().ends_with('ᵍ')
+}
+
+/// Parses an azimuth angle in gradians / gons (`0–400`).
+pub fn parse_gon(value: &str) -> Result<f64, String> {
+    let mut trimmed = value.trim();
+    for suffix in [
+        "gradians", "grads", "grad", "gons", "gon", "GONS", "GON", "g", "G", "ᵍ",
+    ] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            trimmed = stripped.trim();
+            break;
+        }
+    }
+    let gons: f64 = trimmed
+        .parse()
+        .map_err(|_| "Angle in GONS must be a decimal number between 0 and 400.".to_string())?;
+    if !gons.is_finite() || !(0.0..=400.0 + 1.0e-10).contains(&gons) {
+        return Err("Angle in GONS must be between 0 and 400.".to_string());
+    }
+    Ok(gons.min(400.0))
+}
+
+pub fn parse_bearing(value: &str) -> Result<f64, String> {
     let cleaned: String = value
         .chars()
         .map(|c| match c {
@@ -387,6 +554,48 @@ mod tests {
         let area = signed_area(&vertices);
         assert!(area.is_finite());
         assert!((area - 100.0).abs() < 1.0e-8);
+    }
+
+    #[test]
+    fn gons_formatting_parsing_and_csv_roundtrip() {
+        assert!((parse_gon("0").unwrap() - 0.0).abs() < 1.0e-12);
+        assert!((parse_gon("125.4321 gon").unwrap() - 125.4321).abs() < 1.0e-12);
+        assert!((parse_gon("400g").unwrap() - 400.0).abs() < 1.0e-12);
+        assert!(parse_gon("-0.0001").is_err());
+        assert!(parse_gon("400.0001").is_err());
+
+        assert_eq!(
+            format_azimuth_gons(0.0, 10.0, BearingFormat::Spaced),
+            "0.0000 gon"
+        );
+        assert_eq!(
+            format_azimuth_gons(10.0, 0.0, BearingFormat::Spaced),
+            "100.0000 gon"
+        );
+        assert_eq!(
+            format_azimuth_gons(0.0, -10.0, BearingFormat::Compact),
+            "200.0000g"
+        );
+        assert_eq!(
+            format_azimuth_gons(-10.0, 0.0, BearingFormat::Spaced),
+            "300.0000 gon"
+        );
+        // 45° = 50.0000 gon
+        assert_eq!(
+            format_azimuth_gons(10.0, 10.0, BearingFormat::Spaced),
+            "50.0000 gon"
+        );
+
+        let csv = "Distance,Gons,Type,Radius,L/R\n\
+                   20,100.0000,Line,,\n\
+                   15,200.0000,Line,,\n\
+                   20,300.0000,Line,,\n\
+                   ,,Close,,\n";
+        assert!(csv_uses_gons(csv));
+        let shape = from_csv(csv).unwrap();
+        assert!(shape.closed);
+        assert_eq!(shape.vertices.len(), 4);
+        assert!((shape.area.unwrap() - 300.0).abs() < 1.0e-8);
     }
 }
 

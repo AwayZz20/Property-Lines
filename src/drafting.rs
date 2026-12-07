@@ -10,7 +10,7 @@ use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use ocs_plugin_api::host::acadrust::{Color, LineWeight, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, HostSettingValue, LayerConfig, PreviewWire, TableOperation};
 
-use crate::survey::{self, BearingFormat, Boundary};
+use crate::survey::{self, AngleUnit, BearingFormat, Boundary};
 
 pub const XDATA_APP: &str = "OPENCAD_PROPERTY_LINES";
 pub const PROPERTY_LINE_LINETYPE: &str = "PROPERTY_LINE";
@@ -47,6 +47,10 @@ impl SegmentGeometry {
 
     pub fn format_bearing(&self, format: BearingFormat) -> String {
         survey::format_quadrant_bearing(self.dx, self.dy, format)
+    }
+
+    pub fn format_direction(&self, unit: AngleUnit, format: BearingFormat) -> String {
+        survey::format_direction(self.dx, self.dy, unit, format)
     }
 }
 
@@ -457,6 +461,7 @@ pub fn build_segment_tag_entities(
     decimals: usize,
     unit_suffix: &str,
     include_tick: bool,
+    angle_unit: AngleUnit,
 ) -> Vec<EntityType> {
     let mut entities = Vec::with_capacity(segments.len() * if include_tick { 2 } else { 1 });
     let tick_len = text_height * 0.9;
@@ -497,7 +502,7 @@ pub fn build_segment_tag_entities(
             entities.push(EntityType::Line(tick));
         }
 
-        let bearing = seg.format_bearing(BearingFormat::Spaced);
+        let bearing = seg.format_direction(angle_unit, BearingFormat::Spaced);
         let dist = format!("{:.decimals$}{suffix}", seg.display_distance());
         let label = format!("{bearing}\\P{dist}");
         let (rotation, attachment) = readable_label_orientation(seg.tangent_angle, [nx, ny]);
@@ -593,12 +598,20 @@ pub fn effective_table_title(title: &str) -> &str {
     }
 }
 
+fn table_direction_header(angle_unit: AngleUnit) -> &'static str {
+    match angle_unit {
+        AngleUnit::DmsBearings => "Rumbo",
+        AngleUnit::Gons => "Azimut (gon)",
+    }
+}
+
 pub fn table_layout_metrics(
     segments: &[SegmentGeometry],
     title: &str,
     text_height: f64,
     decimals: usize,
     compact_bearing: bool,
+    angle_unit: AngleUnit,
 ) -> (Vec<f64>, Vec<f64>) {
     let bearing_fmt = if compact_bearing {
         BearingFormat::Compact
@@ -607,12 +620,12 @@ pub fn table_layout_metrics(
     };
     let mut max_station_chars = "Estación".chars().count();
     let mut max_dist_chars = "Distancia".chars().count();
-    let mut max_bearing_chars = "Rumbo".chars().count();
+    let mut max_bearing_chars = table_direction_header(angle_unit).chars().count();
     for seg in segments {
         max_station_chars = max_station_chars.max(seg.station.chars().count());
         let d = format!("{:.decimals$}", seg.display_distance());
         max_dist_chars = max_dist_chars.max(d.chars().count());
-        let b = seg.format_bearing(bearing_fmt);
+        let b = seg.format_direction(angle_unit, bearing_fmt);
         max_bearing_chars = max_bearing_chars.max(b.chars().count());
     }
 
@@ -732,11 +745,18 @@ pub fn build_bearings_table(
     text_height: f64,
     decimals: usize,
     compact_bearing: bool,
+    angle_unit: AngleUnit,
     table_style_handle: Option<Handle>,
 ) -> Table {
     let total_rows = segments.len() + 2;
-    let (col_widths, row_heights) =
-        table_layout_metrics(segments, title, text_height, decimals, compact_bearing);
+    let (col_widths, row_heights) = table_layout_metrics(
+        segments,
+        title,
+        text_height,
+        decimals,
+        compact_bearing,
+        angle_unit,
+    );
     let mut table = TableBuilder::new(total_rows, 3)
         .at(Vector3::new(insertion[0], insertion[1], insertion[2]))
         .row_height(text_height * 1.85)
@@ -788,7 +808,7 @@ pub fn build_bearings_table(
     );
     table.merge_cells(CellRange::new(0, 0, 0, 2));
 
-    let headers = ["Estación", "Distancia", "Rumbo"];
+    let headers = ["Estación", "Distancia", table_direction_header(angle_unit)];
     for (col_idx, header) in headers.iter().enumerate() {
         set_styled_cell(
             &mut table,
@@ -830,7 +850,7 @@ pub fn build_bearings_table(
             &mut table,
             row_idx,
             2,
-            &seg.format_bearing(bearing_fmt),
+            &seg.format_direction(angle_unit, bearing_fmt),
             text_height,
             CellAlignment::MiddleLeft,
             margin,
