@@ -879,6 +879,7 @@ fn extract_angle_unit(
     }
 }
 
+#[cfg(test)]
 fn table_from_polyline(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> String {
     table_from_polyline_with_unit(points, bulges, closed, survey::AngleUnit::DmsBearings)
 }
@@ -951,10 +952,6 @@ fn format_boundary_summary(boundary: &survey::Boundary) -> String {
         boundary.vertices.len() - 1
     };
     format!("Property line ready: {segments} segments; {detail}.")
-}
-
-fn starter_dialog_row() -> Vec<String> {
-    starter_dialog_row_for_unit(survey::AngleUnit::DmsBearings)
 }
 
 fn starter_dialog_row_for_unit(unit: survey::AngleUnit) -> Vec<String> {
@@ -1172,6 +1169,7 @@ fn convert_dialog_rows(
     }
 }
 
+#[cfg(test)]
 fn csv_to_dialog_rows(csv_text: &str) -> (Vec<Vec<String>>, bool) {
     let (_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(csv_text);
     (rows, close_polygon)
@@ -1262,6 +1260,7 @@ fn csv_escape_field(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+#[cfg(test)]
 fn dialog_rows_to_boundary(
     rows: &[Vec<String>],
     close_polygon: bool,

@@ -45,10 +45,6 @@ impl SegmentGeometry {
         }
     }
 
-    pub fn format_bearing(&self, format: BearingFormat) -> String {
-        survey::format_quadrant_bearing(self.dx, self.dy, format)
-    }
-
     pub fn format_direction(&self, unit: AngleUnit, format: BearingFormat) -> String {
         survey::format_direction(self.dx, self.dy, unit, format)
     }
