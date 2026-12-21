@@ -12,7 +12,9 @@ use ocs_plugin_api::dialog::{
 use ocs_plugin_api::host::{CommandStep, Handle, InteractiveCommand};
 
 use crate::drafting::{self, SegmentGeometry};
-use crate::survey::{self, AngleUnit, AreaUnit, BearingFormat, Boundary, ClosureReport};
+use crate::survey::{
+    self, AngleUnit, AreaUnit, BearingFormat, Boundary, ClosureReport, OutputLanguage,
+};
 use crate::{table_from_polyline_with_unit, PendingEdit};
 
 const PREVIEW_W: f32 = 430.0;
@@ -68,17 +70,21 @@ pub struct SavedTagConfig {
     pub unit_suffix: String,
     pub include_tick: bool,
     pub angle_unit: AngleUnit,
+    pub label_stations: bool,
+    pub station_prefix: String,
 }
 
 impl SavedTagConfig {
     pub fn encode(&self) -> String {
         format!(
-            "{:.4}|{}|{}|{}|{}",
+            "{:.4}|{}|{}|{}|{}|{}|{}",
             self.text_height,
             self.decimals,
             encode_field(&self.unit_suffix),
             usize::from(self.include_tick),
-            self.angle_unit.code()
+            self.angle_unit.code(),
+            usize::from(self.label_stations),
+            encode_field(&self.station_prefix),
         )
     }
 
@@ -89,12 +95,19 @@ impl SavedTagConfig {
         }
         let text_height: f64 = p[0].parse().ok()?;
         let decimals: usize = p[1].parse().ok()?;
+        let label_stations = p.get(5).is_some_and(|v| *v != "0");
+        let station_prefix = p
+            .get(6)
+            .map(|v| decode_field(v))
+            .unwrap_or_else(|| OutputLanguage::from_host_env().default_station_prefix().to_string());
         Some(Self {
             text_height: text_height.max(0.01),
             decimals: decimals.min(6),
             unit_suffix: decode_field(p[2]),
             include_tick: p[3] != "0",
             angle_unit: AngleUnit::from_code(p[4]),
+            label_stations,
+            station_prefix,
         })
     }
 }
@@ -177,12 +190,14 @@ pub struct SavedTableConfig {
     pub include_summary_row: bool,
     pub include_coordinates: bool,
     pub include_curve_column: bool,
+    pub language: OutputLanguage,
+    pub station_prefix: String,
 }
 
 impl SavedTableConfig {
     pub fn encode(&self) -> String {
         format!(
-            "{}|{:.4}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{:.4}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             encode_field(&self.title),
             self.text_height,
             self.decimals,
@@ -192,6 +207,8 @@ impl SavedTableConfig {
             usize::from(self.include_summary_row),
             usize::from(self.include_coordinates),
             usize::from(self.include_curve_column),
+            self.language.code(),
+            encode_field(&self.station_prefix),
         )
     }
 
@@ -202,8 +219,20 @@ impl SavedTableConfig {
         }
         let text_height: f64 = p[1].parse().ok()?;
         let decimals: usize = p[2].parse().ok()?;
+        let title = decode_field(p[0]);
+        let language = p.get(9).map(|c| OutputLanguage::from_code(c)).unwrap_or_else(|| {
+            if title.eq_ignore_ascii_case("Rumbos y Distancias") {
+                OutputLanguage::Spanish
+            } else {
+                OutputLanguage::from_host_env()
+            }
+        });
+        let station_prefix = p
+            .get(10)
+            .map(|v| decode_field(v))
+            .unwrap_or_else(|| language.default_station_prefix().to_string());
         Some(Self {
-            title: decode_field(p[0]),
+            title,
             text_height: text_height.max(0.01),
             decimals: decimals.min(6),
             compact_bearing: p[3] != "0",
@@ -212,6 +241,8 @@ impl SavedTableConfig {
             include_summary_row: p[6] != "0",
             include_coordinates: p[7] != "0",
             include_curve_column: p[8] != "0",
+            language,
+            station_prefix,
         })
     }
 }
@@ -236,6 +267,7 @@ pub struct PendingSetbackApply {
     pub replace_existing: bool,
     pub label_area: bool,
     pub text_height: f64,
+    pub language: OutputLanguage,
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +279,8 @@ pub struct ExportReportCommand {
     pub bulges: Vec<f64>,
     pub closed: bool,
     pub angle_unit: AngleUnit,
+    pub language: OutputLanguage,
+    pub station_prefix: String,
     pub closure: ClosureReport,
     pub csv_path: String,
     pub save_txt: bool,
@@ -254,6 +288,7 @@ pub struct ExportReportCommand {
     pub active: bool,
     pub pending_export: Arc<Mutex<Option<PendingExportApply>>>,
     pub shared_unit: Arc<Mutex<AngleUnit>>,
+    pub shared_language: Arc<Mutex<OutputLanguage>>,
 }
 
 impl ExportReportCommand {
@@ -264,6 +299,8 @@ impl ExportReportCommand {
             self.closed,
             self.angle_unit,
             &self.closure,
+            self.language,
+            &self.station_prefix,
         )
     }
 
@@ -293,12 +330,25 @@ impl InteractiveCommand for ExportReportCommand {
             });
         }
         dialog = dialog
-            .with_control(DialogControl::Choice {
-                id: "angle_unit".to_string(),
-                label: "Export angle unit".to_string(),
-                options: AngleUnit::dialog_options(),
-                default_index: self.angle_unit.choice_index(),
-            })
+            .with_row(DialogRow::new(vec![
+                DialogControl::Choice {
+                    id: "language".to_string(),
+                    label: "Report language".to_string(),
+                    options: OutputLanguage::dialog_options(),
+                    default_index: self.language.choice_index(),
+                },
+                DialogControl::Choice {
+                    id: "angle_unit".to_string(),
+                    label: "Export angle unit".to_string(),
+                    options: AngleUnit::dialog_options(),
+                    default_index: self.angle_unit.choice_index(),
+                },
+                DialogControl::Text {
+                    id: "station_prefix".to_string(),
+                    label: "Station prefix (e.g. E, St., P)".to_string(),
+                    default: self.station_prefix.clone(),
+                },
+            ]))
             .with_control(DialogControl::TextArea {
                 id: "report".to_string(),
                 label: "Traverse & Closure Report (selectable)".to_string(),
@@ -322,18 +372,55 @@ impl InteractiveCommand for ExportReportCommand {
     }
 
     fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
-        if !self.active || event.control_id != "angle_unit" {
+        if !self.active {
             return DialogActionResponse::None;
         }
-        let next = match event.value {
-            Some(DialogValue::Choice { index, .. }) => AngleUnit::from_choice_index(index),
-            _ => self.angle_unit,
-        };
-        self.angle_unit = next;
-        if let Ok(mut slot) = self.shared_unit.lock() {
-            *slot = next;
-        }
         let mut updates = HashMap::new();
+        let mut changed = false;
+
+        if event.control_id == "language" {
+            let next_lang = match event.value {
+                Some(DialogValue::Choice { index, .. }) => OutputLanguage::from_choice_index(index),
+                _ => self.language,
+            };
+            self.language = next_lang;
+            if let Ok(mut slot) = self.shared_language.lock() {
+                *slot = next_lang;
+            }
+            let current_prefix = match event.current_values.get("station_prefix") {
+                Some(DialogValue::Text(s)) => s.clone(),
+                _ => self.station_prefix.clone(),
+            };
+            if OutputLanguage::is_default_station_prefix(&current_prefix) {
+                self.station_prefix = next_lang.default_station_prefix().to_string();
+                updates.insert(
+                    "station_prefix".to_string(),
+                    DialogValue::Text(self.station_prefix.clone()),
+                );
+            } else {
+                self.station_prefix = current_prefix;
+            }
+            changed = true;
+        } else if event.control_id == "angle_unit" {
+            let next = match event.value {
+                Some(DialogValue::Choice { index, .. }) => AngleUnit::from_choice_index(index),
+                _ => self.angle_unit,
+            };
+            self.angle_unit = next;
+            if let Ok(mut slot) = self.shared_unit.lock() {
+                *slot = next;
+            }
+            changed = true;
+        } else if event.control_id == "station_prefix" {
+            if let Some(DialogValue::Text(s)) = event.value {
+                self.station_prefix = s;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return DialogActionResponse::None;
+        }
         updates.insert("report".to_string(), DialogValue::Text(self.build_report()));
         DialogActionResponse::UpdateValues(updates)
     }
@@ -345,6 +432,15 @@ impl InteractiveCommand for ExportReportCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                if let Some(DialogValue::Choice { index, .. }) = values.get("language") {
+                    self.language = OutputLanguage::from_choice_index(*index);
+                    if let Ok(mut slot) = self.shared_language.lock() {
+                        *slot = self.language;
+                    }
+                }
+                if let Some(DialogValue::Text(s)) = values.get("station_prefix") {
+                    self.station_prefix = s.clone();
+                }
                 if let Some(DialogValue::Choice { index, .. }) = values.get("angle_unit") {
                     self.angle_unit = AngleUnit::from_choice_index(*index);
                     if let Ok(mut slot) = self.shared_unit.lock() {
@@ -401,6 +497,7 @@ pub struct BowditchAdjustCommand {
     pub adjusted_csv: String,
     pub adjusted_boundary: Boundary,
     pub before_report: ClosureReport,
+    pub station_prefix: String,
     pub refresh_annotations: bool,
     pub active: bool,
     pub pending_edit: Arc<Mutex<Option<PendingEdit>>>,
@@ -420,6 +517,7 @@ impl InteractiveCommand for BowditchAdjustCommand {
             Some(&self.adjusted_boundary),
             None,
             [0.0, 0.0],
+            &self.station_prefix,
             PREVIEW_W,
             PREVIEW_H,
         );
@@ -502,6 +600,7 @@ pub struct ReverseDirectionCommand {
     pub bulges: Vec<f64>,
     pub closed: bool,
     pub angle_unit: AngleUnit,
+    pub station_prefix: String,
     pub reverse: bool,
     pub start_index: usize,
     pub refresh_annotations: bool,
@@ -556,6 +655,7 @@ impl InteractiveCommand for ReverseDirectionCommand {
             Some(&boundary),
             None,
             [0.0, 0.0],
+            &self.station_prefix,
             PREVIEW_W,
             PREVIEW_H,
         );
@@ -622,6 +722,7 @@ impl InteractiveCommand for ReverseDirectionCommand {
             Some(&boundary),
             None,
             [0.0, 0.0],
+            &self.station_prefix,
             PREVIEW_W,
             PREVIEW_H,
         );
@@ -685,22 +786,26 @@ pub struct SetbackCommand {
     pub replace_existing: bool,
     pub label_area: bool,
     pub text_height: f64,
+    pub language: OutputLanguage,
+    pub station_prefix: String,
     pub error: Option<String>,
     pub active: bool,
     pub pending_setback: Arc<Mutex<Option<PendingSetbackApply>>>,
+    pub shared_language: Arc<Mutex<OutputLanguage>>,
 }
 
 impl SetbackCommand {
     pub fn build_rows(
         segments: &[SegmentGeometry],
         angle_unit: AngleUnit,
+        station_prefix: &str,
         default_setback: f64,
     ) -> Vec<Vec<String>> {
         segments
             .iter()
             .map(|seg| {
                 vec![
-                    seg.station.clone(),
+                    seg.format_station(station_prefix),
                     format!("{:.2}", seg.display_distance()),
                     seg.format_direction(angle_unit, BearingFormat::Compact),
                     format!("{default_setback:.2}"),
@@ -746,6 +851,7 @@ impl SetbackCommand {
                     Some(&outer),
                     Some((&off_pts, &off_bulges)),
                     origin,
+                    &self.station_prefix,
                     PREVIEW_W,
                     PREVIEW_H,
                 );
@@ -761,6 +867,7 @@ impl SetbackCommand {
                     Some(&outer),
                     None,
                     origin,
+                    &self.station_prefix,
                     PREVIEW_W,
                     PREVIEW_H,
                 );
@@ -849,12 +956,47 @@ impl InteractiveCommand for SetbackCommand {
                 id: "label_area".to_string(),
                 label: "Place buildable area label inside setback".to_string(),
                 default: self.label_area,
+            })
+            .with_control(DialogControl::Choice {
+                id: "language".to_string(),
+                label: "Buildable area label language".to_string(),
+                options: OutputLanguage::dialog_options(),
+                default_index: self.language.choice_index(),
             });
         Some(dialog)
     }
 
     fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
         if !self.active {
+            return DialogActionResponse::None;
+        }
+        if event.control_id == "language" {
+            if let Some(DialogValue::Choice { index, .. }) = event.value {
+                let prev_default = self.language.default_station_prefix().to_string();
+                self.language = OutputLanguage::from_choice_index(index);
+                if let Ok(mut slot) = self.shared_language.lock() {
+                    *slot = self.language;
+                }
+                if self.station_prefix == prev_default
+                    || OutputLanguage::is_default_station_prefix(&self.station_prefix)
+                {
+                    let next_prefix = self.language.default_station_prefix().to_string();
+                    self.station_prefix = next_prefix.clone();
+                    let segments =
+                        drafting::extract_segments(&self.points, &self.bulges, true);
+                    for (row, seg) in self.rows.iter_mut().zip(segments.iter()) {
+                        if let Some(cell) = row.first_mut() {
+                            *cell = seg.format_station(&next_prefix);
+                        }
+                    }
+                    let (items, summary) = self.compute_preview(&self.rows);
+                    let mut updates = HashMap::new();
+                    updates.insert("setbacks".to_string(), DialogValue::Table(self.rows.clone()));
+                    updates.insert("preview".to_string(), DialogValue::Sketch(items));
+                    updates.insert("setback_summary".to_string(), DialogValue::Text(summary));
+                    return DialogActionResponse::UpdateValues(updates);
+                }
+            }
             return DialogActionResponse::None;
         }
         if let Some(DialogValue::Number(u)) = event.current_values.get("uniform") {
@@ -896,6 +1038,12 @@ impl InteractiveCommand for SetbackCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                if let Some(DialogValue::Choice { index, .. }) = values.get("language") {
+                    self.language = OutputLanguage::from_choice_index(*index);
+                    if let Ok(mut slot) = self.shared_language.lock() {
+                        *slot = self.language;
+                    }
+                }
                 if let Some(DialogValue::Number(u)) = values.get("uniform") {
                     if u.is_finite() && *u >= 0.0 {
                         self.uniform_dist = *u;
@@ -923,6 +1071,7 @@ impl InteractiveCommand for SetbackCommand {
                                 replace_existing: self.replace_existing,
                                 label_area: self.label_area,
                                 text_height: self.text_height,
+                                language: self.language,
                             });
                         }
                         CommandStep::Dispatch("PL_APPLY_SETBACK".to_string())

@@ -199,6 +199,321 @@ impl AreaUnit {
     }
 }
 
+/// Output language for CAD schedules, labels, station prefixes, and closure reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputLanguage {
+    #[default]
+    English,
+    Spanish,
+    Portuguese,
+    French,
+    German,
+    Italian,
+    Turkish,
+}
+
+impl OutputLanguage {
+    pub fn from_host_tag(tag: &str) -> Self {
+        let primary = tag
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "es" => Self::Spanish,
+            "pt" => Self::Portuguese,
+            "fr" => Self::French,
+            "de" => Self::German,
+            "it" => Self::Italian,
+            "tr" => Self::Turkish,
+            _ => Self::English,
+        }
+    }
+
+    pub fn from_host_env() -> Self {
+        ocs_plugin_api::host_language()
+            .map(|tag| Self::from_host_tag(&tag))
+            .unwrap_or(Self::English)
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Spanish => "es",
+            Self::Portuguese => "pt",
+            Self::French => "fr",
+            Self::German => "de",
+            Self::Italian => "it",
+            Self::Turkish => "tr",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "es" | "spanish" | "español" => Self::Spanish,
+            "pt" | "portuguese" | "português" => Self::Portuguese,
+            "fr" | "french" | "français" => Self::French,
+            "de" | "german" | "deutsch" => Self::German,
+            "it" | "italian" | "italiano" => Self::Italian,
+            "tr" | "turkish" | "türkçe" => Self::Turkish,
+            _ => Self::English,
+        }
+    }
+
+    pub fn choice_index(self) -> usize {
+        match self {
+            Self::English => 0,
+            Self::Spanish => 1,
+            Self::Portuguese => 2,
+            Self::French => 3,
+            Self::German => 4,
+            Self::Italian => 5,
+            Self::Turkish => 6,
+        }
+    }
+
+    pub fn from_choice_index(index: usize) -> Self {
+        match index {
+            1 => Self::Spanish,
+            2 => Self::Portuguese,
+            3 => Self::French,
+            4 => Self::German,
+            5 => Self::Italian,
+            6 => Self::Turkish,
+            _ => Self::English,
+        }
+    }
+
+    pub fn dialog_options() -> Vec<String> {
+        vec![
+            "English".to_string(),
+            "Español".to_string(),
+            "Português".to_string(),
+            "Français".to_string(),
+            "Deutsch".to_string(),
+            "Italiano".to_string(),
+            "Türkçe".to_string(),
+        ]
+    }
+
+    pub fn default_table_title(self) -> &'static str {
+        match self {
+            Self::English => "Bearings and Distances",
+            Self::Spanish => "Rumbos y Distancias",
+            Self::Portuguese => "Rumos e Distâncias",
+            Self::French => "Gisements et Distances",
+            Self::German => "Richtungen und Strecken",
+            Self::Italian => "Direzioni e Distanze",
+            Self::Turkish => "Semt ve Mesafeler",
+        }
+    }
+
+    pub fn is_default_table_title(title: &str) -> bool {
+        let trimmed = title.trim();
+        trimmed.is_empty()
+            || [
+                Self::English,
+                Self::Spanish,
+                Self::Portuguese,
+                Self::French,
+                Self::German,
+                Self::Italian,
+                Self::Turkish,
+            ]
+            .into_iter()
+            .any(|lang| trimmed.eq_ignore_ascii_case(lang.default_table_title()))
+    }
+
+    pub fn default_station_prefix(self) -> &'static str {
+        match self {
+            Self::English => "St.",
+            Self::Spanish => "E",
+            Self::Portuguese => "E",
+            Self::French => "St.",
+            Self::German => "P",
+            Self::Italian => "St.",
+            Self::Turkish => "İst.",
+        }
+    }
+
+    pub fn is_default_station_prefix(prefix: &str) -> bool {
+        let trimmed = prefix.trim();
+        ["St.", "E", "P", "İst.", ""]
+            .into_iter()
+            .any(|p| trimmed == p)
+    }
+
+    pub fn default_area_prefix(self) -> &'static str {
+        match self {
+            Self::English => "Area:",
+            Self::Spanish => "Área:",
+            Self::Portuguese => "Área:",
+            Self::French => "Surface :",
+            Self::German => "Fläche:",
+            Self::Italian => "Area:",
+            Self::Turkish => "Alan:",
+        }
+    }
+
+    pub fn is_default_area_prefix(prefix: &str) -> bool {
+        let trimmed = prefix.trim();
+        [
+            "Area:",
+            "Área:",
+            "Surface :",
+            "Surface:",
+            "Fläche:",
+            "Alan:",
+        ]
+        .into_iter()
+        .any(|p| trimmed.eq_ignore_ascii_case(p))
+    }
+
+    pub fn setback_area_label(self, formatted_area: &str) -> String {
+        match self {
+            Self::English => format!("Buildable area: {formatted_area} m²"),
+            Self::Spanish => format!("Área edificable: {formatted_area} m²"),
+            Self::Portuguese => format!("Área edificável: {formatted_area} m²"),
+            Self::French => format!("Surface constructible : {formatted_area} m²"),
+            Self::German => format!("Bebaubare Fläche: {formatted_area} m²"),
+            Self::Italian => format!("Area edificabile: {formatted_area} m²"),
+            Self::Turkish => format!("İnşaat alanı: {formatted_area} m²"),
+        }
+    }
+
+    pub fn table_station_header(self) -> &'static str {
+        match self {
+            Self::English => "Station",
+            Self::Spanish => "Estación",
+            Self::Portuguese => "Estação",
+            Self::French => "Station",
+            Self::German => "Punkt",
+            Self::Italian => "Stazione",
+            Self::Turkish => "İstasyon",
+        }
+    }
+
+    pub fn table_north_header(self) -> &'static str {
+        match self {
+            Self::English => "North (Y)",
+            Self::Spanish => "Norte (Y)",
+            Self::Portuguese => "Norte (Y)",
+            Self::French => "Nord (Y)",
+            Self::German => "Nord (Y)",
+            Self::Italian => "Nord (Y)",
+            Self::Turkish => "Kuzey (Y)",
+        }
+    }
+
+    pub fn table_east_header(self) -> &'static str {
+        match self {
+            Self::English => "East (X)",
+            Self::Spanish => "Este (X)",
+            Self::Portuguese => "Este (X)",
+            Self::French => "Est (X)",
+            Self::German => "Ost (X)",
+            Self::Italian => "Est (X)",
+            Self::Turkish => "Doğu (X)",
+        }
+    }
+
+    pub fn table_distance_header(self) -> &'static str {
+        match self {
+            Self::English => "Distance",
+            Self::Spanish => "Distancia",
+            Self::Portuguese => "Distância",
+            Self::French => "Distance",
+            Self::German => "Strecke",
+            Self::Italian => "Distanza",
+            Self::Turkish => "Mesafe",
+        }
+    }
+
+    pub fn table_direction_header(self, angle_unit: AngleUnit) -> &'static str {
+        match (self, angle_unit) {
+            (Self::English, AngleUnit::DmsBearings) => "Bearing",
+            (Self::English, AngleUnit::Gons) => "Azimuth (gon)",
+            (Self::English, AngleUnit::AzimuthDeg) => "Azimuth (°)",
+            (Self::Spanish, AngleUnit::DmsBearings) => "Rumbo",
+            (Self::Spanish, AngleUnit::Gons) => "Azimut (gon)",
+            (Self::Spanish, AngleUnit::AzimuthDeg) => "Azimut (°)",
+            (Self::Portuguese, AngleUnit::DmsBearings) => "Rumo",
+            (Self::Portuguese, AngleUnit::Gons) => "Azimute (gon)",
+            (Self::Portuguese, AngleUnit::AzimuthDeg) => "Azimute (°)",
+            (Self::French, AngleUnit::DmsBearings) => "Gisement",
+            (Self::French, AngleUnit::Gons) => "Azimut (gon)",
+            (Self::French, AngleUnit::AzimuthDeg) => "Azimut (°)",
+            (Self::German, AngleUnit::DmsBearings) => "Richtung",
+            (Self::German, AngleUnit::Gons) => "Azimut (gon)",
+            (Self::German, AngleUnit::AzimuthDeg) => "Azimut (°)",
+            (Self::Italian, AngleUnit::DmsBearings) => "Direzione",
+            (Self::Italian, AngleUnit::Gons) => "Azimut (gon)",
+            (Self::Italian, AngleUnit::AzimuthDeg) => "Azimut (°)",
+            (Self::Turkish, AngleUnit::DmsBearings) => "Semt",
+            (Self::Turkish, AngleUnit::Gons) => "Azimut (gon)",
+            (Self::Turkish, AngleUnit::AzimuthDeg) => "Azimut (°)",
+        }
+    }
+
+    pub fn table_curve_header(self) -> &'static str {
+        match self {
+            Self::English => "Curve (R / Δ / C)",
+            Self::Spanish => "Curva (R / Δ / C)",
+            Self::Portuguese => "Curva (R / Δ / C)",
+            Self::French => "Courbe (R / Δ / C)",
+            Self::German => "Bogen (R / Δ / C)",
+            Self::Italian => "Curva (R / Δ / C)",
+            Self::Turkish => "Kurb (R / Δ / C)",
+        }
+    }
+
+    pub fn table_summary_closed(self, perim: &str, area_m2: &str, area_ha: &str) -> String {
+        match self {
+            Self::English => format!("Perimeter: {perim} m  |  Area: {area_m2} m² ({area_ha} ha)"),
+            Self::Spanish => format!("Perímetro: {perim} m  |  Área: {area_m2} m² ({area_ha} ha)"),
+            Self::Portuguese => format!("Perímetro: {perim} m  |  Área: {area_m2} m² ({area_ha} ha)"),
+            Self::French => format!("Périmètre : {perim} m  |  Surface : {area_m2} m² ({area_ha} ha)"),
+            Self::German => format!("Umfang: {perim} m  |  Fläche: {area_m2} m² ({area_ha} ha)"),
+            Self::Italian => format!("Perimetro: {perim} m  |  Area: {area_m2} m² ({area_ha} ha)"),
+            Self::Turkish => format!("Çevre: {perim} m  |  Alan: {area_m2} m² ({area_ha} ha)"),
+        }
+    }
+
+    pub fn table_summary_open(self, perim: &str) -> String {
+        match self {
+            Self::English => format!("Perimeter: {perim} m  |  Open traverse"),
+            Self::Spanish => format!("Perímetro: {perim} m  |  Poligonal abierta"),
+            Self::Portuguese => format!("Perímetro: {perim} m  |  Poligonal aberta"),
+            Self::French => format!("Périmètre : {perim} m  |  Polygonal ouvert"),
+            Self::German => format!("Umfang: {perim} m  |  Offener Zug"),
+            Self::Italian => format!("Perimetro: {perim} m  |  Poligonale aperta"),
+            Self::Turkish => format!("Çevre: {perim} m  |  Açık poligon"),
+        }
+    }
+}
+
+/// Formats a vertex station marker like `E1`, `St.1`, `P1`, or `1` when prefix is empty.
+pub fn format_station_label(prefix: &str, index_1_based: usize) -> String {
+    let p = prefix.trim();
+    if p.is_empty() {
+        index_1_based.to_string()
+    } else {
+        format!("{p}{index_1_based}")
+    }
+}
+
+/// Formats a segment station range like `E1-E2`, `St.1-St.2`, or `1-2` when prefix is empty.
+pub fn format_segment_station(prefix: &str, start_1_based: usize, end_1_based: usize) -> String {
+    let a = format_station_label(prefix, start_1_based);
+    let b = format_station_label(prefix, end_1_based);
+    if prefix.trim().ends_with('-') {
+        format!("{a} / {b}")
+    } else {
+        format!("{a}-{b}")
+    }
+}
+
 /// Formats a finite number with fixed decimals and optional thousands grouping (`,`).
 pub fn format_grouped_number(value: f64, decimals: usize, use_grouping: bool) -> String {
     let raw = format!("{value:.decimals$}");
@@ -957,42 +1272,211 @@ pub fn format_technical_report(
     closed: bool,
     unit: AngleUnit,
     report: &ClosureReport,
+    language: OutputLanguage,
+    station_prefix: &str,
 ) -> String {
+    let (
+        banner,
+        lbl_status,
+        val_closed,
+        val_open,
+        lbl_unit,
+        lbl_verts,
+        lbl_segs,
+        lbl_perim,
+        lbl_area,
+        val_na,
+        lbl_err,
+        lbl_gap,
+        lbl_prec,
+        col_seg,
+        col_dist,
+        col_dir,
+        col_type,
+        col_rad,
+    ) = match language {
+        OutputLanguage::English => (
+            "=== PROPERTY LINE SURVEY & CLOSURE REPORT ===",
+            "Status",
+            "Closed",
+            "Open",
+            "Angle Unit",
+            "Vertices",
+            "Segments",
+            "Perimeter",
+            "Area",
+            "N/A (open traverse)",
+            "Closure Error",
+            "Linear Gap",
+            "Relative Precision",
+            "Station",
+            "Distance",
+            "Direction",
+            "Type",
+            "Radius",
+        ),
+        OutputLanguage::Spanish => (
+            "=== REPORTE TOPOGRÁFICO DE LINDEROS Y CIERRE ===",
+            "Estado",
+            "Cerrado",
+            "Abierto",
+            "Unidad angular",
+            "Vértices",
+            "Tramos",
+            "Perímetro",
+            "Área",
+            "N/D (poligonal abierta)",
+            "Error de cierre",
+            "Brecha lineal",
+            "Precisión relativa",
+            "Estación",
+            "Distancia",
+            "Dirección",
+            "Tipo",
+            "Radio",
+        ),
+        OutputLanguage::Portuguese => (
+            "=== RELATÓRIO TOPOGRÁFICO DE DIVISAS E FECHAMENTO ===",
+            "Estado",
+            "Fechado",
+            "Aberto",
+            "Unidade angular",
+            "Vértices",
+            "Segmentos",
+            "Perímetro",
+            "Área",
+            "N/D (poligonal aberta)",
+            "Erro de fechamento",
+            "Erro linear",
+            "Precisão relativa",
+            "Estação",
+            "Distância",
+            "Direção",
+            "Tipo",
+            "Raio",
+        ),
+        OutputLanguage::French => (
+            "=== RAPPORT TOPOGRAPHIQUE DE LIMITES ET FERMETURE ===",
+            "Statut",
+            "Fermé",
+            "Ouvert",
+            "Unité angulaire",
+            "Sommets",
+            "Segments",
+            "Périmètre",
+            "Surface",
+            "N/D (polygonal ouvert)",
+            "Erreur de fermeture",
+            "Écart linéaire",
+            "Précision relative",
+            "Station",
+            "Distance",
+            "Direction",
+            "Type",
+            "Rayon",
+        ),
+        OutputLanguage::German => (
+            "=== GRENZVERMESSUNGS- UND ABSCHLUSSBERICHT ===",
+            "Status",
+            "Geschlossen",
+            "Offen",
+            "Winkeleinheit",
+            "Punkte",
+            "Abschnitte",
+            "Umfang",
+            "Fläche",
+            "N/V (offener Zug)",
+            "Abschlussfehler",
+            "Lineare Abweichung",
+            "Relative Genauigkeit",
+            "Punkt",
+            "Strecke",
+            "Richtung",
+            "Typ",
+            "Radius",
+        ),
+        OutputLanguage::Italian => (
+            "=== RELAZIONE TOPOGRAFICA CONFINI E CHIUSURA ===",
+            "Stato",
+            "Chiuso",
+            "Aperto",
+            "Unità angolare",
+            "Vertici",
+            "Tratti",
+            "Perimetro",
+            "Area",
+            "N/D (poligonale aperta)",
+            "Errore di chiusura",
+            "Scarto lineare",
+            "Precisione relativa",
+            "Stazione",
+            "Distanza",
+            "Direzione",
+            "Tipo",
+            "Raggio",
+        ),
+        OutputLanguage::Turkish => (
+            "=== PARSEL SINIRI ÖLÇÜM VE KAPANMA RAPORU ===",
+            "Durum",
+            "Kapalı",
+            "Açık",
+            "Açı Birimi",
+            "Köşe",
+            "Kenar",
+            "Çevre",
+            "Alan",
+            "Yok (açık poligon)",
+            "Kapanma Hatası",
+            "Doğrusal Fark",
+            "Bağıl Hassasiyet",
+            "İstasyon",
+            "Mesafe",
+            "Yön",
+            "Tür",
+            "Yarıçap",
+        ),
+    };
+
     let mut out = String::new();
-    out.push_str("=== PROPERTY LINE SURVEY & CLOSURE REPORT ===\n");
+    out.push_str(banner);
+    out.push('\n');
     out.push_str(&format!(
-        "Status: {}\n",
-        if report.closed { "Closed" } else { "Open" }
+        "{lbl_status}: {}\n",
+        if report.closed { val_closed } else { val_open }
     ));
-    out.push_str(&format!("Angle Unit: {}\n", unit.display_name()));
+    out.push_str(&format!("{lbl_unit}: {}\n", unit.display_name()));
     out.push_str(&format!(
-        "Vertices: {} | Segments: {}\n",
+        "{lbl_verts}: {} | {lbl_segs}: {}\n",
         points.len(),
         report.segment_count
     ));
-    out.push_str(&format!("Perimeter: {:.4} m\n", report.perimeter));
+    out.push_str(&format!("{lbl_perim}: {:.4} m\n", report.perimeter));
     if let Some(area) = report.area {
         out.push_str(&format!(
-            "Area: {} m² | {} ha | {} tareas | {} ft²\n",
+            "{lbl_area}: {} m² | {} ha | {} tareas | {} ft²\n",
             format_grouped_number(area, 2, true),
             format_grouped_number(AreaUnit::Hectares.convert_from_m2(area), 4, true),
             format_grouped_number(AreaUnit::Tareas.convert_from_m2(area), 4, true),
             format_grouped_number(AreaUnit::SquareFeet.convert_from_m2(area), 2, true),
         ));
     } else {
-        out.push_str("Area: N/A (open traverse)\n");
+        out.push_str(&format!("{lbl_area}: {val_na}\n"));
     }
     out.push_str(&format!(
-        "Closure Error: dX = {:+.4}, dY = {:+.4}, Linear Gap = {:.4}\n",
+        "{lbl_err}: dX = {:+.4}, dY = {:+.4}, {lbl_gap} = {:.4}\n",
         report.dx_error, report.dy_error, report.closure_gap
     ));
-    out.push_str(&format!(
-        "Relative Precision: {}\n\n",
+    let prec = if report.relative_precision.is_none() {
+        val_closed.to_string()
+    } else {
         report.precision_text()
-    ));
+    };
+    out.push_str(&format!("{lbl_prec}: {prec}\n\n"));
 
-    out.push_str("Seg   | Distance    | Direction               | Type | Radius\n");
-    out.push_str("------+-------------+-------------------------+------+----------\n");
+    out.push_str(&format!(
+        "{col_seg:<11} | {col_dist:<11} | {col_dir:<23} | {col_type:<4} | {col_rad}\n"
+    ));
+    out.push_str("------------+-------------+-------------------------+------+----------\n");
     let count = points.len();
     let seg_count = if count < 2 {
         0
@@ -1023,10 +1507,10 @@ pub fn format_technical_report(
             (chord, "Line", "-".to_string())
         };
         let st_end = if closed && next == 0 { 1 } else { next + 1 };
-        let station = format!("{}-{st_end}", i + 1);
+        let station = format_segment_station(station_prefix, i + 1, st_end);
         let dir = format_direction(dx, dy, unit, BearingFormat::Spaced);
         out.push_str(&format!(
-            "{station:<5} | {dist:>11.3} | {dir:<23} | {kind} | {radius_str}\n"
+            "{station:<11} | {dist:>11.3} | {dir:<23} | {kind} | {radius_str}\n"
         ));
     }
     out

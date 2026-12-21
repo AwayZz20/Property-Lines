@@ -225,6 +225,8 @@ struct PendingTagApply {
     decimals: usize,
     unit_suffix: String,
     include_tick: bool,
+    label_stations: bool,
+    station_prefix: String,
     replace_existing: bool,
     angle_unit: survey::AngleUnit,
 }
@@ -243,6 +245,8 @@ struct PendingTableApply {
     include_coordinates: bool,
     include_curve_column: bool,
     angle_unit: survey::AngleUnit,
+    language: survey::OutputLanguage,
+    station_prefix: String,
 }
 
 #[derive(Clone)]
@@ -263,7 +267,6 @@ struct PendingNorthApply {
     angle_unit: survey::AngleUnit,
 }
 
-#[derive(Default)]
 struct PropertyLinesPlugin {
     pending_edit: Arc<Mutex<Option<PendingEdit>>>,
     pending_pick: Arc<Mutex<Vec<Handle>>>,
@@ -274,6 +277,24 @@ struct PropertyLinesPlugin {
     pending_export: Arc<Mutex<Option<tools::PendingExportApply>>>,
     pending_setback: Arc<Mutex<Option<tools::PendingSetbackApply>>>,
     angle_unit: Arc<Mutex<survey::AngleUnit>>,
+    language: Arc<Mutex<survey::OutputLanguage>>,
+}
+
+impl Default for PropertyLinesPlugin {
+    fn default() -> Self {
+        Self {
+            pending_edit: Arc::new(Mutex::new(None)),
+            pending_pick: Arc::new(Mutex::new(Vec::new())),
+            pending_tag: Arc::new(Mutex::new(None)),
+            pending_table: Arc::new(Mutex::new(None)),
+            pending_area: Arc::new(Mutex::new(None)),
+            pending_north: Arc::new(Mutex::new(None)),
+            pending_export: Arc::new(Mutex::new(None)),
+            pending_setback: Arc::new(Mutex::new(None)),
+            angle_unit: Arc::new(Mutex::new(survey::AngleUnit::default())),
+            language: Arc::new(Mutex::new(survey::OutputLanguage::from_host_env())),
+        }
+    }
 }
 
 impl BuiltinPlugin for PropertyLinesPlugin {
@@ -526,6 +547,38 @@ impl PropertyLinesPlugin {
             .unwrap_or(survey::AngleUnit::DmsBearings)
     }
 
+    fn current_language(&self) -> survey::OutputLanguage {
+        self.language
+            .lock()
+            .ok()
+            .map(|l| *l)
+            .unwrap_or_else(survey::OutputLanguage::from_host_env)
+    }
+
+    fn language_for_entity(&self, entity: &EntityType) -> survey::OutputLanguage {
+        let meta = entity.common().extended_data.get_record(XDATA_META_APP);
+        drafting::read_meta_value(meta, "cfg_table")
+            .and_then(tools::SavedTableConfig::decode)
+            .map(|c| c.language)
+            .unwrap_or_else(|| self.current_language())
+    }
+
+    fn station_prefix_for_entity(&self, entity: &EntityType) -> String {
+        let meta = entity.common().extended_data.get_record(XDATA_META_APP);
+        if let Some(tbl) = drafting::read_meta_value(meta, "cfg_table")
+            .and_then(tools::SavedTableConfig::decode)
+        {
+            return tbl.station_prefix;
+        }
+        if let Some(tag) = drafting::read_meta_value(meta, "cfg_tag")
+            .and_then(tools::SavedTagConfig::decode)
+            .filter(|c| c.label_stations)
+        {
+            return tag.station_prefix;
+        }
+        self.current_language().default_station_prefix().to_string()
+    }
+
     fn take_pending_picks(&self) -> Vec<Handle> {
         self.pending_pick
             .lock()
@@ -731,6 +784,9 @@ impl PropertyLinesPlugin {
             "cfg_tag",
         )
         .and_then(tools::SavedTagConfig::decode);
+        let lang = self.language_for_entity(&entity);
+        let has_stations =
+            drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_stations());
         if let Ok(mut slot) = self.pending_tag.lock() {
             *slot = None;
         }
@@ -743,12 +799,22 @@ impl PropertyLinesPlugin {
                 .unwrap_or_else(|| "m".to_string()),
             decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
             include_tick: saved.as_ref().map(|c| c.include_tick).unwrap_or(true),
+            label_stations: saved
+                .as_ref()
+                .map(|c| c.label_stations)
+                .unwrap_or(has_stations),
+            station_prefix: saved
+                .as_ref()
+                .map(|c| c.station_prefix.clone())
+                .unwrap_or_else(|| self.station_prefix_for_entity(&entity)),
+            language: lang,
             replace_existing: true,
             angle_unit: saved.as_ref().map(|c| c.angle_unit).unwrap_or(default_unit),
             error: None,
             active: true,
             pending_tag: Arc::clone(&self.pending_tag),
             shared_unit: Arc::clone(&self.angle_unit),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -778,7 +844,7 @@ impl PropertyLinesPlugin {
         } else {
             entity.common().layer.clone()
         };
-        let new_entities = drafting::build_segment_tag_entities(
+        let mut new_entities = drafting::build_segment_tag_entities(
             pending.handle,
             &segments,
             &layer,
@@ -788,6 +854,18 @@ impl PropertyLinesPlugin {
             pending.include_tick,
             pending.angle_unit,
         );
+        if pending.label_stations {
+            new_entities.extend(drafting::build_vertex_station_labels(
+                pending.handle,
+                &points,
+                &bulges,
+                closed,
+                &segments,
+                &layer,
+                pending.text_height,
+                &pending.station_prefix,
+            ));
+        }
         let boundary = survey::boundary_from_points(&points, &bulges, closed);
         let cfg = tools::SavedTagConfig {
             text_height: pending.text_height,
@@ -795,6 +873,8 @@ impl PropertyLinesPlugin {
             unit_suffix: pending.unit_suffix.clone(),
             include_tick: pending.include_tick,
             angle_unit: pending.angle_unit,
+            label_stations: pending.label_stations,
+            station_prefix: pending.station_prefix.clone(),
         };
         let meta = drafting::upsert_meta_kv(
             entity.common().extended_data.get_record(XDATA_META_APP),
@@ -810,6 +890,13 @@ impl PropertyLinesPlugin {
                 pending.handle,
                 drafting::cleanup_kinds_for_tags(),
             );
+            if pending.label_stations {
+                drafting::remove_existing_annotations(
+                    host,
+                    pending.handle,
+                    drafting::cleanup_kinds_for_stations(),
+                );
+            }
         }
         host.add_entities(new_entities);
         let _ = host.write_record(pending.handle, meta);
@@ -866,6 +953,10 @@ impl PropertyLinesPlugin {
             "cfg_table",
         )
         .and_then(tools::SavedTableConfig::decode);
+        let lang = saved
+            .as_ref()
+            .map(|c| c.language)
+            .unwrap_or_else(|| self.current_language());
         if let Ok(mut slot) = self.pending_table.lock() {
             *slot = None;
         }
@@ -879,7 +970,7 @@ impl PropertyLinesPlugin {
             title: saved
                 .as_ref()
                 .map(|c| c.title.clone())
-                .unwrap_or_else(|| "Rumbos y Distancias".to_string()),
+                .unwrap_or_else(|| lang.default_table_title().to_string()),
             text_height: saved.as_ref().map(|c| c.text_height).unwrap_or(default_height),
             decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
             compact_bearing: saved.as_ref().map(|c| c.compact_bearing).unwrap_or(true),
@@ -898,9 +989,15 @@ impl PropertyLinesPlugin {
                 .map(|c| c.include_curve_column)
                 .unwrap_or(has_arcs),
             angle_unit: saved.as_ref().map(|c| c.angle_unit).unwrap_or(default_unit),
+            language: lang,
+            station_prefix: saved
+                .as_ref()
+                .map(|c| c.station_prefix.clone())
+                .unwrap_or_else(|| lang.default_station_prefix().to_string()),
             cached_layout: None,
             pending_table: Arc::clone(&self.pending_table),
             shared_unit: Arc::clone(&self.angle_unit),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -937,6 +1034,8 @@ impl PropertyLinesPlugin {
             decimals: pending.decimals,
             compact_bearing: pending.compact_bearing,
             angle_unit: pending.angle_unit,
+            language: pending.language,
+            station_prefix: &pending.station_prefix,
             include_summary_row: pending.include_summary_row,
             include_coordinates: pending.include_coordinates,
             include_curve_column: pending.include_curve_column,
@@ -960,6 +1059,7 @@ impl PropertyLinesPlugin {
                 &segments,
                 &layer,
                 pending.text_height,
+                &pending.station_prefix,
             )
         } else {
             Vec::new()
@@ -976,6 +1076,8 @@ impl PropertyLinesPlugin {
             include_summary_row: pending.include_summary_row,
             include_coordinates: pending.include_coordinates,
             include_curve_column: pending.include_curve_column,
+            language: pending.language,
+            station_prefix: pending.station_prefix.clone(),
         };
         let meta = drafting::upsert_meta_kv(
             entity.common().extended_data.get_record(XDATA_META_APP),
@@ -1007,7 +1109,7 @@ impl PropertyLinesPlugin {
         host.end_undo_group();
         host.push_info(&format!(
             "Placed '{}' ({} rows) on layer '{layer}'.",
-            drafting::effective_table_title(&pending.title),
+            drafting::effective_table_title_for(&pending.title, pending.language),
             segments.len()
         ));
     }
@@ -1063,6 +1165,7 @@ impl PropertyLinesPlugin {
             "cfg_area",
         )
         .and_then(tools::SavedAreaConfig::decode);
+        let lang = self.language_for_entity(&entity);
         if let Ok(mut slot) = self.pending_area.lock() {
             *slot = None;
         }
@@ -1074,7 +1177,7 @@ impl PropertyLinesPlugin {
             prefix: saved
                 .as_ref()
                 .map(|c| c.prefix.clone())
-                .unwrap_or_else(|| "Área:".to_string()),
+                .unwrap_or_else(|| lang.default_area_prefix().to_string()),
             unit: saved
                 .as_ref()
                 .map(|c| c.custom_symbol.clone())
@@ -1090,9 +1193,11 @@ impl PropertyLinesPlugin {
             decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
             auto_center: false,
             replace_existing: true,
+            language: lang,
             cached_text: String::new(),
             error: None,
             pending_area: Arc::clone(&self.pending_area),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -1290,6 +1395,8 @@ impl PropertyLinesPlugin {
                 let b = survey::boundary_from_points(&points, &bulges, closed);
                 survey::closure_report_from_boundary(&b)
             });
+        let lang = self.language_for_entity(&entity);
+        let station_prefix = self.station_prefix_for_entity(&entity);
         if let Ok(mut slot) = self.pending_export.lock() {
             *slot = None;
         }
@@ -1298,6 +1405,8 @@ impl PropertyLinesPlugin {
             bulges,
             closed,
             angle_unit: unit,
+            language: lang,
+            station_prefix,
             closure,
             csv_path: String::new(),
             save_txt: true,
@@ -1305,6 +1414,7 @@ impl PropertyLinesPlugin {
             active: true,
             pending_export: Arc::clone(&self.pending_export),
             shared_unit: Arc::clone(&self.angle_unit),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -1388,6 +1498,7 @@ impl PropertyLinesPlugin {
             }
         };
         let has_linked = self.has_any_linked_annotations(host, handle);
+        let station_prefix = self.station_prefix_for_entity(&entity);
         if let Ok(mut slot) = self.pending_edit.lock() {
             *slot = None;
         }
@@ -1397,6 +1508,7 @@ impl PropertyLinesPlugin {
             adjusted_csv,
             adjusted_boundary,
             before_report,
+            station_prefix,
             refresh_annotations: has_linked,
             active: true,
             pending_edit: Arc::clone(&self.pending_edit),
@@ -1461,6 +1573,7 @@ impl PropertyLinesPlugin {
             .map(|csv| survey::csv_angle_unit(&csv))
             .unwrap_or_else(|| self.current_angle_unit());
         let has_linked = self.has_any_linked_annotations(host, handle);
+        let station_prefix = self.station_prefix_for_entity(&entity);
         if let Ok(mut slot) = self.pending_edit.lock() {
             *slot = None;
         }
@@ -1470,6 +1583,7 @@ impl PropertyLinesPlugin {
             bulges: clean_bulges,
             closed,
             angle_unit: unit,
+            station_prefix,
             reverse: reverse_default,
             start_index: 0,
             refresh_annotations: has_linked,
@@ -1532,7 +1646,9 @@ impl PropertyLinesPlugin {
             .map(|s| s.chord_length)
             .fold(f64::INFINITY, f64::min);
         let default_sb = ((min_seg * 0.15).clamp(0.5, 3.0) * 2.0).round() / 2.0;
-        let rows = tools::SetbackCommand::build_rows(&segments, unit, default_sb);
+        let lang = self.language_for_entity(&entity);
+        let station_prefix = self.station_prefix_for_entity(&entity);
+        let rows = tools::SetbackCommand::build_rows(&segments, unit, &station_prefix, default_sb);
         let text_height = drafting::default_annotation_height(&clean_pts);
         if let Ok(mut slot) = self.pending_setback.lock() {
             *slot = None;
@@ -1547,9 +1663,12 @@ impl PropertyLinesPlugin {
             replace_existing: true,
             label_area: true,
             text_height,
+            language: lang,
+            station_prefix,
             error: None,
             active: true,
             pending_setback: Arc::clone(&self.pending_setback),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -1573,10 +1692,8 @@ impl PropertyLinesPlugin {
         if pending.label_area {
             let center = drafting::parcel_centroid_with_bulges(&pending.points, &pending.bulges)
                 .unwrap_or(pending.points[0]);
-            let text = format!(
-                "Área edificable: {} m²",
-                survey::format_grouped_number(pending.buildable_area_m2, 2, true)
-            );
+            let formatted = survey::format_grouped_number(pending.buildable_area_m2, 2, true);
+            let text = pending.language.setback_area_label(&formatted);
             to_add.push(drafting::build_setback_area_label_entity(
                 pending.owner,
                 center,
@@ -1658,6 +1775,11 @@ impl PropertyLinesPlugin {
         let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
             .map(|csv| survey::csv_angle_unit(&csv))
             .unwrap_or_else(|| self.current_angle_unit());
+        let lang = self.current_language();
+        let saved_tag = drafting::read_meta_value(meta_rec, "cfg_tag")
+            .and_then(tools::SavedTagConfig::decode);
+        let saved_table = drafting::read_meta_value(meta_rec, "cfg_table")
+            .and_then(tools::SavedTableConfig::decode);
         let boundary = survey::boundary_from_points(&points, &bulges, closed);
 
         let mut groups_refreshed = 0usize;
@@ -1665,15 +1787,15 @@ impl PropertyLinesPlugin {
 
         // 1. Segment tags
         if drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_tags()) {
-            let cfg = drafting::read_meta_value(meta_rec, "cfg_tag")
-                .and_then(tools::SavedTagConfig::decode)
-                .unwrap_or(tools::SavedTagConfig {
-                    text_height: default_height,
-                    decimals: 2,
-                    unit_suffix: "m".to_string(),
-                    include_tick: true,
-                    angle_unit: default_unit,
-                });
+            let cfg = saved_tag.clone().unwrap_or(tools::SavedTagConfig {
+                text_height: default_height,
+                decimals: 2,
+                unit_suffix: "m".to_string(),
+                include_tick: true,
+                angle_unit: default_unit,
+                label_stations: false,
+                station_prefix: lang.default_station_prefix().to_string(),
+            });
             drafting::remove_existing_annotations(host, handle, drafting::cleanup_kinds_for_tags());
             to_add.extend(drafting::build_segment_tag_entities(
                 handle,
@@ -1691,12 +1813,16 @@ impl PropertyLinesPlugin {
         // 2. Area label (if parcel is closed / has area)
         if drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_area()) {
             if let Some(area_m2) = boundary.area.filter(|a| a.is_finite() && *a > 1.0e-9) {
+                let area_lang = saved_table
+                    .as_ref()
+                    .map(|c| c.language)
+                    .unwrap_or(lang);
                 let cfg = drafting::read_meta_value(meta_rec, "cfg_area")
                     .and_then(tools::SavedAreaConfig::decode)
                     .unwrap_or(tools::SavedAreaConfig {
                         text_height: default_height * 1.25,
                         decimals: 2,
-                        prefix: "Área:".to_string(),
+                        prefix: area_lang.default_area_prefix().to_string(),
                         primary_unit: survey::AreaUnit::SquareMeters,
                         custom_symbol: String::new(),
                         secondary_unit: None,
@@ -1725,13 +1851,22 @@ impl PropertyLinesPlugin {
         // 3. Vertex station labels
         let has_stations =
             drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_stations());
-        let saved_table = drafting::read_meta_value(meta_rec, "cfg_table")
-            .and_then(tools::SavedTableConfig::decode);
         if has_stations {
             let st_height = saved_table
                 .as_ref()
                 .map(|c| c.text_height)
+                .or_else(|| saved_tag.as_ref().map(|c| c.text_height))
                 .unwrap_or(default_height);
+            let st_prefix = saved_table
+                .as_ref()
+                .map(|c| c.station_prefix.as_str())
+                .or_else(|| {
+                    saved_tag
+                        .as_ref()
+                        .filter(|c| c.label_stations)
+                        .map(|c| c.station_prefix.as_str())
+                })
+                .unwrap_or_else(|| lang.default_station_prefix());
             drafting::remove_existing_annotations(
                 host,
                 handle,
@@ -1745,6 +1880,7 @@ impl PropertyLinesPlugin {
                 &segments,
                 &layer,
                 st_height,
+                st_prefix,
             ));
             groups_refreshed += 1;
         }
@@ -1753,7 +1889,7 @@ impl PropertyLinesPlugin {
         if let Some(table_pos) = drafting::find_existing_annotation_insertion(host, handle, "table") {
             let has_arcs = segments.iter().any(|s| s.radius.is_some());
             let cfg = saved_table.unwrap_or(tools::SavedTableConfig {
-                title: "Rumbos y Distancias".to_string(),
+                title: lang.default_table_title().to_string(),
                 text_height: default_height,
                 decimals: 2,
                 compact_bearing: true,
@@ -1762,6 +1898,8 @@ impl PropertyLinesPlugin {
                 include_summary_row: true,
                 include_coordinates: false,
                 include_curve_column: has_arcs,
+                language: lang,
+                station_prefix: lang.default_station_prefix().to_string(),
             });
             let opts = drafting::TableBuildOptions {
                 title: &cfg.title,
@@ -1769,6 +1907,8 @@ impl PropertyLinesPlugin {
                 decimals: cfg.decimals,
                 compact_bearing: cfg.compact_bearing,
                 angle_unit: cfg.angle_unit,
+                language: cfg.language,
+                station_prefix: &cfg.station_prefix,
                 include_summary_row: cfg.include_summary_row,
                 include_coordinates: cfg.include_coordinates,
                 include_curve_column: cfg.include_curve_column,
@@ -2576,6 +2716,7 @@ fn live_table_preview_and_summary(
     close_polygon: bool,
     angle_unit: survey::AngleUnit,
 ) -> (Vec<ocs_plugin_api::dialog::SketchItem>, String) {
+    let preview_prefix = survey::OutputLanguage::from_host_env().default_station_prefix();
     match dialog_rows_to_boundary_with_unit(rows, close_polygon, angle_unit) {
         Ok((_csv, boundary)) => {
             let report = survey::closure_report_from_boundary(&boundary);
@@ -2583,6 +2724,7 @@ fn live_table_preview_and_summary(
                 Some(&boundary),
                 None,
                 [0.0, 0.0],
+                preview_prefix,
                 TABLE_PREVIEW_W,
                 TABLE_PREVIEW_H,
             );
@@ -2615,6 +2757,7 @@ fn live_table_preview_and_summary(
                 None,
                 None,
                 [0.0, 0.0],
+                preview_prefix,
                 TABLE_PREVIEW_W,
                 TABLE_PREVIEW_H,
             ),
@@ -3709,12 +3852,16 @@ struct TagOptionsCommand {
     unit_suffix: String,
     decimals: usize,
     include_tick: bool,
+    label_stations: bool,
+    station_prefix: String,
+    language: survey::OutputLanguage,
     replace_existing: bool,
     angle_unit: survey::AngleUnit,
     error: Option<String>,
     active: bool,
     pending_tag: Arc<Mutex<Option<PendingTagApply>>>,
     shared_unit: Arc<Mutex<survey::AngleUnit>>,
+    shared_language: Arc<Mutex<survey::OutputLanguage>>,
 }
 
 impl InteractiveCommand for TagOptionsCommand {
@@ -3772,6 +3919,18 @@ impl InteractiveCommand for TagOptionsCommand {
                 label: "Draw midpoint perpendicular tick line".to_string(),
                 default: self.include_tick,
             })
+            .with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
+                    id: "label_stations".to_string(),
+                    label: "Label corner stations (e.g. E1, St.1)".to_string(),
+                    default: self.label_stations,
+                },
+                DialogControl::Text {
+                    id: "station_prefix".to_string(),
+                    label: "Station prefix".to_string(),
+                    default: self.station_prefix.clone(),
+                },
+            ]))
             .with_control(DialogControl::Checkbox {
                 id: "replace".to_string(),
                 label: "Replace existing segment tags on this boundary".to_string(),
@@ -3798,10 +3957,19 @@ impl InteractiveCommand for TagOptionsCommand {
                 }
                 self.include_tick =
                     matches!(values.get("tick"), Some(DialogValue::Bool(true)) | None);
+                if let Some(DialogValue::Bool(ls)) = values.get("label_stations") {
+                    self.label_stations = *ls;
+                }
+                if let Some(DialogValue::Text(p)) = values.get("station_prefix") {
+                    self.station_prefix = p.trim().to_string();
+                }
                 self.replace_existing =
                     matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
                 self.angle_unit = extract_angle_unit(&values, self.angle_unit);
                 set_shared_angle_unit(&self.shared_unit, self.angle_unit);
+                if let Ok(mut slot) = self.shared_language.lock() {
+                    *slot = self.language;
+                }
 
                 let height = match values.get("height") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
@@ -3821,6 +3989,8 @@ impl InteractiveCommand for TagOptionsCommand {
                         decimals: self.decimals,
                         unit_suffix: self.unit_suffix.clone(),
                         include_tick: self.include_tick,
+                        label_stations: self.label_stations,
+                        station_prefix: self.station_prefix.clone(),
                         replace_existing: self.replace_existing,
                         angle_unit: self.angle_unit,
                     });
@@ -3859,9 +4029,12 @@ struct ScheduleTableCommand {
     include_coordinates: bool,
     include_curve_column: bool,
     angle_unit: survey::AngleUnit,
+    language: survey::OutputLanguage,
+    station_prefix: String,
     cached_layout: Option<(Vec<f64>, Vec<f64>)>,
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
     shared_unit: Arc<Mutex<survey::AngleUnit>>,
+    shared_language: Arc<Mutex<survey::OutputLanguage>>,
 }
 
 impl ScheduleTableCommand {
@@ -3872,6 +4045,8 @@ impl ScheduleTableCommand {
             decimals: self.decimals,
             compact_bearing: self.compact_bearing,
             angle_unit: self.angle_unit,
+            language: self.language,
+            station_prefix: &self.station_prefix,
             include_summary_row: self.include_summary_row,
             include_coordinates: self.include_coordinates,
             include_curve_column: self.include_curve_column,
@@ -3885,7 +4060,7 @@ impl InteractiveCommand for ScheduleTableCommand {
     fn prompt(&self) -> String {
         match self.stage {
             ScheduleTableStage::Dialog => {
-                "Configure Rumbos y Distancias table (Esc to cancel):".to_string()
+                "Configure Property Line data table (Esc to cancel):".to_string()
             }
             ScheduleTableStage::PlacePoint => format!(
                 "Click top-left insertion point for '{}' ({} rows):",
@@ -3901,7 +4076,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             return None;
         }
         let mut dialog = DialogDef::new("Bearings and Distances Table")
-            .width(500.0)
+            .width(520.0)
             .submit_label("Place Table")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -3912,17 +4087,32 @@ impl InteractiveCommand for ScheduleTableCommand {
             });
         }
         dialog = dialog
-            .with_control(DialogControl::Text {
-                id: "title".to_string(),
-                label: "Table title".to_string(),
-                default: self.title.clone(),
-            })
-            .with_control(DialogControl::Choice {
-                id: DIALOG_ANGLE_UNIT_ID.to_string(),
-                label: "Angle unit".to_string(),
-                options: survey::AngleUnit::dialog_options(),
-                default_index: self.angle_unit.choice_index(),
-            })
+            .with_row(DialogRow::new(vec![
+                DialogControl::Choice {
+                    id: "language".to_string(),
+                    label: "Table & label language".to_string(),
+                    options: survey::OutputLanguage::dialog_options(),
+                    default_index: self.language.choice_index(),
+                },
+                DialogControl::Choice {
+                    id: DIALOG_ANGLE_UNIT_ID.to_string(),
+                    label: "Angle unit".to_string(),
+                    options: survey::AngleUnit::dialog_options(),
+                    default_index: self.angle_unit.choice_index(),
+                },
+            ]))
+            .with_row(DialogRow::new(vec![
+                DialogControl::Text {
+                    id: "title".to_string(),
+                    label: "Table title".to_string(),
+                    default: self.title.clone(),
+                },
+                DialogControl::Text {
+                    id: "station_prefix".to_string(),
+                    label: "Station prefix (e.g. E, St., P)".to_string(),
+                    default: self.station_prefix.clone(),
+                },
+            ]))
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
                     id: "height".to_string(),
@@ -3948,7 +4138,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             })
             .with_control(DialogControl::Checkbox {
                 id: "stations".to_string(),
-                label: "Label corner stations (1, 2, 3...) on drawing".to_string(),
+                label: "Label corner stations (e.g. E1, St.1) on drawing".to_string(),
                 default: self.label_stations,
             })
             .with_control(DialogControl::Checkbox {
@@ -3958,7 +4148,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             })
             .with_control(DialogControl::Checkbox {
                 id: "coords".to_string(),
-                label: "Include vertex coordinates (Norte / Este columns)".to_string(),
+                label: "Include vertex coordinates (North / East columns)".to_string(),
                 default: self.include_coordinates,
             })
             .with_control(DialogControl::Checkbox {
@@ -3974,6 +4164,51 @@ impl InteractiveCommand for ScheduleTableCommand {
         Some(dialog)
     }
 
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        if self.stage != ScheduleTableStage::Dialog || event.control_id != "language" {
+            return DialogActionResponse::None;
+        }
+        let next_lang = match event.value {
+            Some(DialogValue::Choice { index, .. }) => {
+                survey::OutputLanguage::from_choice_index(index)
+            }
+            _ => self.language,
+        };
+        self.language = next_lang;
+        if let Ok(mut slot) = self.shared_language.lock() {
+            *slot = next_lang;
+        }
+        let mut updates = HashMap::new();
+        let current_title = match event.current_values.get("title") {
+            Some(DialogValue::Text(s)) => s.clone(),
+            _ => self.title.clone(),
+        };
+        if survey::OutputLanguage::is_default_table_title(&current_title) {
+            self.title = next_lang.default_table_title().to_string();
+            updates.insert("title".to_string(), DialogValue::Text(self.title.clone()));
+        } else {
+            self.title = current_title;
+        }
+        let current_prefix = match event.current_values.get("station_prefix") {
+            Some(DialogValue::Text(s)) => s.clone(),
+            _ => self.station_prefix.clone(),
+        };
+        if survey::OutputLanguage::is_default_station_prefix(&current_prefix) {
+            self.station_prefix = next_lang.default_station_prefix().to_string();
+            updates.insert(
+                "station_prefix".to_string(),
+                DialogValue::Text(self.station_prefix.clone()),
+            );
+        } else {
+            self.station_prefix = current_prefix;
+        }
+        if updates.is_empty() {
+            DialogActionResponse::None
+        } else {
+            DialogActionResponse::UpdateValues(updates)
+        }
+    }
+
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
         match response {
             DialogResponse::Cancelled => {
@@ -3981,6 +4216,15 @@ impl InteractiveCommand for ScheduleTableCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                if let Some(DialogValue::Choice { index, .. }) = values.get("language") {
+                    self.language = survey::OutputLanguage::from_choice_index(*index);
+                    if let Ok(mut slot) = self.shared_language.lock() {
+                        *slot = self.language;
+                    }
+                }
+                if let Some(DialogValue::Text(p)) = values.get("station_prefix") {
+                    self.station_prefix = p.trim().to_string();
+                }
                 self.decimals = match values.get("decimals") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
                         (*v as usize).min(6)
@@ -3991,6 +4235,8 @@ impl InteractiveCommand for ScheduleTableCommand {
                     let trimmed = t.trim();
                     if !trimmed.is_empty() {
                         self.title = trimmed.to_string();
+                    } else {
+                        self.title = self.language.default_table_title().to_string();
                     }
                 }
                 self.compact_bearing =
@@ -4063,6 +4309,8 @@ impl InteractiveCommand for ScheduleTableCommand {
                 include_coordinates: self.include_coordinates,
                 include_curve_column: self.include_curve_column,
                 angle_unit: self.angle_unit,
+                language: self.language,
+                station_prefix: self.station_prefix.clone(),
             });
         }
         CommandStep::Dispatch("PL_APPLY_TABLE".to_string())
@@ -4091,9 +4339,11 @@ struct AreaOptionsCommand {
     decimals: usize,
     auto_center: bool,
     replace_existing: bool,
+    language: survey::OutputLanguage,
     cached_text: String,
     error: Option<String>,
     pending_area: Arc<Mutex<Option<PendingAreaApply>>>,
+    shared_language: Arc<Mutex<survey::OutputLanguage>>,
 }
 
 impl AreaOptionsCommand {
@@ -4119,14 +4369,38 @@ impl AreaOptionsCommand {
         format!("Label preview: {single_line}")
     }
 
-    fn sync_from_values(&mut self, values: &HashMap<String, DialogValue>) {
+    fn sync_from_values(&mut self, values: &HashMap<String, DialogValue>) -> bool {
+        let mut prefix_updated_by_language = false;
+        if let Some(DialogValue::Choice { index, .. }) = values.get("language") {
+            let next_lang = survey::OutputLanguage::from_choice_index(*index);
+            let lang_changed = next_lang != self.language;
+            self.language = next_lang;
+            if let Ok(mut slot) = self.shared_language.lock() {
+                *slot = next_lang;
+            }
+            if lang_changed {
+                let current_prefix = values
+                    .get("prefix")
+                    .and_then(|v| match v {
+                        DialogValue::Text(p) => Some(p.trim()),
+                        _ => None,
+                    })
+                    .unwrap_or(self.prefix.as_str());
+                if survey::OutputLanguage::is_default_area_prefix(current_prefix) {
+                    self.prefix = next_lang.default_area_prefix().to_string();
+                    prefix_updated_by_language = true;
+                }
+            }
+        }
         if let Some(DialogValue::Number(v)) = values.get("decimals") {
             if v.is_finite() && *v >= 0.0 {
                 self.decimals = (*v as usize).min(6);
             }
         }
-        if let Some(DialogValue::Text(p)) = values.get("prefix") {
-            self.prefix = p.trim().to_string();
+        if !prefix_updated_by_language {
+            if let Some(DialogValue::Text(p)) = values.get("prefix") {
+                self.prefix = p.trim().to_string();
+            }
         }
         if let Some(DialogValue::Text(u)) = values.get("unit") {
             self.unit = u.trim().to_string();
@@ -4149,6 +4423,7 @@ impl AreaOptionsCommand {
         if let Some(DialogValue::Bool(r)) = values.get("replace") {
             self.replace_existing = *r;
         }
+        prefix_updated_by_language
     }
 
     fn queue_apply(&self, insertion: [f64; 3]) {
@@ -4219,6 +4494,12 @@ impl InteractiveCommand for AreaOptionsCommand {
                 id: "area_preview".to_string(),
                 text: self.preview_line(),
                 align_h: None,
+            })
+            .with_control(DialogControl::Choice {
+                id: "language".to_string(),
+                label: "Label language".to_string(),
+                options: survey::OutputLanguage::dialog_options(),
+                default_index: self.language.choice_index(),
             })
             .with_row(DialogRow::new(vec![
                 DialogControl::Choice {
@@ -4293,8 +4574,11 @@ impl InteractiveCommand for AreaOptionsCommand {
         if self.stage != AreaStage::Dialog {
             return DialogActionResponse::None;
         }
-        self.sync_from_values(&event.current_values);
+        let prefix_updated = self.sync_from_values(&event.current_values);
         let mut updates = HashMap::new();
+        if prefix_updated {
+            updates.insert("prefix".to_string(), DialogValue::Text(self.prefix.clone()));
+        }
         updates.insert(
             "area_preview".to_string(),
             DialogValue::Text(self.preview_line()),
@@ -5022,15 +5306,19 @@ mod existing_polyline_tests {
             unit_suffix: "m".to_string(),
             decimals: 2,
             include_tick: true,
+            label_stations: true,
+            station_prefix: "E".to_string(),
+            language: survey::OutputLanguage::Spanish,
             replace_existing: true,
             angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             active: true,
             pending_tag: Arc::clone(&pending_tag),
             shared_unit: Arc::clone(&shared_unit),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::Spanish)),
         };
         let tag_dlg = tag_cmd.modal_dialog().expect("tag dialog");
-        assert_eq!(tag_dlg.rows.len(), 4);
+        assert_eq!(tag_dlg.rows.len(), 5);
         assert_eq!(tag_dlg.submit_label, "Apply Tags");
         assert_eq!(tag_dlg.cancel_label, "Cancel");
 
@@ -5060,9 +5348,11 @@ mod existing_polyline_tests {
             decimals: 2,
             auto_center: false,
             replace_existing: true,
+            language: survey::OutputLanguage::Spanish,
             cached_text: String::new(),
             error: None,
             pending_area: Arc::clone(&pending_area),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::Spanish)),
         };
         let area_dlg = area_cmd.modal_dialog().expect("area dialog");
         assert_eq!(area_dlg.title, "Property Line Area Label (m²)");
@@ -5390,8 +5680,10 @@ mod existing_polyline_tests {
         let bulges = [0.0, 0.2679491924311227, 0.0, 0.0, 0.0]; // 60° arc (R = 10.0)
         let segments = drafting::extract_segments(&pts, &bulges, true);
         assert_eq!(segments.len(), 4);
-        assert_eq!(segments[0].station, "1-2");
-        assert_eq!(segments[3].station, "4-1");
+        assert_eq!(segments[0].format_station(""), "1-2");
+        assert_eq!(segments[3].format_station(""), "4-1");
+        assert_eq!(segments[0].format_station("E"), "E1-E2");
+        assert_eq!(segments[3].format_station("E"), "E4-E1");
         assert!((segments[0].radius.unwrap() - 10.0).abs() < 1.0e-6);
 
         let owner = Handle::new(77);
@@ -5403,12 +5695,13 @@ mod existing_polyline_tests {
             &segments,
             "Property Line",
             0.5,
+            "E",
         );
         assert_eq!(stations.len(), 4);
         let EntityType::MText(first_station) = &stations[0] else {
             panic!("expected centered MText station label");
         };
-        assert_eq!(first_station.value, "1");
+        assert_eq!(first_station.value, "E1");
         assert_eq!(first_station.attachment_point, AttachmentPoint::MiddleCenter);
 
         let tags = drafting::build_segment_tag_entities(
@@ -5454,12 +5747,16 @@ mod existing_polyline_tests {
             unit_suffix: "m".to_string(),
             decimals: 2,
             include_tick: true,
+            label_stations: false,
+            station_prefix: "St.".to_string(),
+            language: survey::OutputLanguage::English,
             replace_existing: true,
             angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             active: true,
             pending_tag: Arc::new(Mutex::new(None)),
             shared_unit,
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::English)),
         };
         let mut bad = HashMap::new();
         bad.insert("height".to_string(), DialogValue::Number(0.0));
@@ -5506,10 +5803,14 @@ mod existing_polyline_tests {
             unit_suffix: "m | ft".to_string(),
             include_tick: false,
             angle_unit: survey::AngleUnit::AzimuthDeg,
+            label_stations: true,
+            station_prefix: "Est.".to_string(),
         };
         let decoded_tag = tools::SavedTagConfig::decode(&tag_cfg.encode()).unwrap();
         assert_eq!(decoded_tag.unit_suffix, "m | ft");
         assert_eq!(decoded_tag.angle_unit, survey::AngleUnit::AzimuthDeg);
+        assert!(decoded_tag.label_stations);
+        assert_eq!(decoded_tag.station_prefix, "Est.");
 
         let area_cfg = tools::SavedAreaConfig {
             text_height: 0.8,
@@ -5535,11 +5836,19 @@ mod existing_polyline_tests {
             include_summary_row: true,
             include_coordinates: true,
             include_curve_column: true,
+            language: survey::OutputLanguage::Spanish,
+            station_prefix: "E".to_string(),
         };
         let decoded_table = tools::SavedTableConfig::decode(&table_cfg.encode()).unwrap();
         assert_eq!(decoded_table.title, "Cuadro | Rumbos");
         assert!(decoded_table.include_coordinates);
         assert!(decoded_table.include_curve_column);
+        assert_eq!(decoded_table.language, survey::OutputLanguage::Spanish);
+        assert_eq!(decoded_table.station_prefix, "E");
+        let legacy_table =
+            tools::SavedTableConfig::decode("Rumbos y Distancias|0.5000|2|1|1|dms|1|0|0").unwrap();
+        assert_eq!(legacy_table.language, survey::OutputLanguage::Spanish);
+        assert_eq!(legacy_table.station_prefix, "E");
     }
 
     #[test]
@@ -5622,6 +5931,8 @@ mod existing_polyline_tests {
             decimals: 2,
             compact_bearing: true,
             angle_unit: survey::AngleUnit::AzimuthDeg,
+            language: survey::OutputLanguage::Spanish,
+            station_prefix: "E",
             include_summary_row: true,
             include_coordinates: true,
             include_curve_column: true,
@@ -5644,6 +5955,7 @@ mod existing_polyline_tests {
         assert_eq!(table.cell_text(1, 2), Some("Este (X)"));
         assert_eq!(table.cell_text(1, 4), Some("Azimut (°)"));
         assert_eq!(table.cell_text(1, 5), Some("Curva (R / Δ / C)"));
+        assert_eq!(table.cell_text(2, 0), Some("E1-E2"));
         assert_eq!(table.cell_text(2, 1), Some("200.00"));
         assert_eq!(table.cell_text(2, 2), Some("100.00"));
         assert!(table.cell_text(2, 5).unwrap().contains("R=10.00"));
@@ -5671,15 +5983,24 @@ mod existing_polyline_tests {
             bulges: bulges.clone(),
             original_area_m2: 300.0,
             uniform_dist: 2.0,
-            rows: tools::SetbackCommand::build_rows(&segs, survey::AngleUnit::DmsBearings, 2.0),
+            rows: tools::SetbackCommand::build_rows(
+                &segs,
+                survey::AngleUnit::DmsBearings,
+                "E",
+                2.0,
+            ),
             replace_existing: true,
             label_area: true,
             text_height: 0.5,
+            language: survey::OutputLanguage::Spanish,
+            station_prefix: "E".to_string(),
             error: None,
             active: true,
             pending_setback: Arc::clone(&pending_sb),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::Spanish)),
         };
         assert!(sb_cmd.modal_dialog().is_some());
+        assert_eq!(sb_cmd.rows[0][0], "E1-E2");
         let mut sb_vals = HashMap::new();
         sb_vals.insert("uniform".to_string(), DialogValue::Number(2.0));
         sb_vals.insert("setbacks".to_string(), DialogValue::Table(sb_cmd.rows.clone()));
@@ -5691,6 +6012,7 @@ mod existing_polyline_tests {
         ));
         let sb_res = pending_sb.lock().unwrap().take().unwrap();
         assert!((sb_res.buildable_area_m2 - 176.0).abs() < 1.0e-6);
+        assert_eq!(sb_res.language, survey::OutputLanguage::Spanish);
 
         // 2. Reverse / Station 1 command: rotate to vertex 2 and reverse
         let pending_edit = Arc::new(Mutex::new(None));
@@ -5700,6 +6022,7 @@ mod existing_polyline_tests {
             bulges: bulges.clone(),
             closed: true,
             angle_unit: survey::AngleUnit::DmsBearings,
+            station_prefix: "E".to_string(),
             reverse: true,
             start_index: 1,
             refresh_annotations: true,
@@ -5735,6 +6058,8 @@ mod existing_polyline_tests {
             bulges,
             closed: true,
             angle_unit: survey::AngleUnit::DmsBearings,
+            language: survey::OutputLanguage::English,
+            station_prefix: "St.".to_string(),
             closure,
             csv_path: String::new(),
             save_txt: true,
@@ -5742,6 +6067,7 @@ mod existing_polyline_tests {
             active: true,
             pending_export: Arc::clone(&pending_exp),
             shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::English)),
         };
         let mut evals = HashMap::new();
         evals.insert(
@@ -5759,5 +6085,220 @@ mod existing_polyline_tests {
         let (txt_path, txt_body) = exp_res.report_txt.unwrap();
         assert_eq!(txt_path, "parcel_out_report.txt");
         assert!(txt_body.contains("Perimeter: 70.0000 m"));
+        assert!(txt_body.contains("St.1-St.2"));
+    }
+
+    #[test]
+    fn multilanguage_tables_stations_and_reports_work() {
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("es-DO"),
+            survey::OutputLanguage::Spanish
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("en-US"),
+            survey::OutputLanguage::English
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("pt-BR"),
+            survey::OutputLanguage::Portuguese
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("fr-FR"),
+            survey::OutputLanguage::French
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("de-DE"),
+            survey::OutputLanguage::German
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("it-IT"),
+            survey::OutputLanguage::Italian
+        );
+        assert_eq!(
+            survey::OutputLanguage::from_host_tag("tr-TR"),
+            survey::OutputLanguage::Turkish
+        );
+
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 15.0, 0.0],
+            [0.0, 15.0, 0.0],
+        ];
+        let bulges = [0.0; 4];
+        let segments = drafting::extract_segments(&pts, &bulges, true);
+        let boundary = survey::boundary_from_points(&pts, &bulges, true);
+        let perim = survey::boundary_perimeter(&boundary);
+
+        for (lang, expected_title, expected_st_col, expected_dir_col, expected_cell0, expected_summary) in [
+            (
+                survey::OutputLanguage::English,
+                "Bearings and Distances",
+                "Station",
+                "Bearing",
+                "St.1-St.2",
+                "Perimeter:",
+            ),
+            (
+                survey::OutputLanguage::Portuguese,
+                "Rumos e Distâncias",
+                "Estação",
+                "Rumo",
+                "E1-E2",
+                "Perímetro:",
+            ),
+            (
+                survey::OutputLanguage::French,
+                "Gisements et Distances",
+                "Station",
+                "Gisement",
+                "St.1-St.2",
+                "Périmètre :",
+            ),
+            (
+                survey::OutputLanguage::German,
+                "Richtungen und Strecken",
+                "Punkt",
+                "Richtung",
+                "P1-P2",
+                "Umfang:",
+            ),
+            (
+                survey::OutputLanguage::Italian,
+                "Direzioni e Distanze",
+                "Stazione",
+                "Direzione",
+                "St.1-St.2",
+                "Perimetro:",
+            ),
+            (
+                survey::OutputLanguage::Turkish,
+                "Semt ve Mesafeler",
+                "İstasyon",
+                "Semt",
+                "İst.1-İst.2",
+                "Çevre:",
+            ),
+        ] {
+            let prefix = lang.default_station_prefix();
+            let opts = drafting::TableBuildOptions {
+                title: lang.default_table_title(),
+                text_height: 0.5,
+                decimals: 2,
+                compact_bearing: true,
+                angle_unit: survey::AngleUnit::DmsBearings,
+                language: lang,
+                station_prefix: prefix,
+                include_summary_row: true,
+                include_coordinates: false,
+                include_curve_column: false,
+                closed_area: boundary.area,
+                total_perimeter: perim,
+            };
+            let table = drafting::build_bearings_table_with_options(
+                Some(Handle::new(50)),
+                &segments,
+                &opts,
+                [0.0, 0.0, 0.0],
+                "Property Line",
+                None,
+            );
+            assert_eq!(table.cell_text(0, 0), Some(expected_title));
+            assert_eq!(table.cell_text(1, 0), Some(expected_st_col));
+            assert_eq!(table.cell_text(1, 2), Some(expected_dir_col));
+            assert_eq!(table.cell_text(2, 0), Some(expected_cell0));
+            assert!(
+                table.cell_text(6, 0).unwrap().contains(expected_summary),
+                "lang {:?} summary was: {:?}",
+                lang,
+                table.cell_text(6, 0)
+            );
+        }
+
+        // Spanish report uses localized headings and prefixed segment names.
+        let es_report = survey::format_technical_report(
+            &pts,
+            &bulges,
+            true,
+            survey::AngleUnit::DmsBearings,
+            &survey::closure_report_from_boundary(&boundary),
+            survey::OutputLanguage::Spanish,
+            "E",
+        );
+        assert!(es_report.contains("=== REPORTE TOPOGRÁFICO DE LINDEROS Y CIERRE ==="));
+        assert!(es_report.contains("Perímetro: 70.0000 m"));
+        assert!(es_report.contains("E1-E2"));
+
+        // Live language switch in ScheduleTableCommand updates default title & station prefix,
+        // while preserving custom values.
+        let shared_lang = Arc::new(Mutex::new(survey::OutputLanguage::Spanish));
+        let mut tbl_cmd = ScheduleTableCommand {
+            handle: Handle::new(99),
+            segments,
+            closed_area: boundary.area,
+            total_perimeter: perim,
+            error: None,
+            stage: ScheduleTableStage::Dialog,
+            title: "Rumbos y Distancias".to_string(),
+            text_height: 0.5,
+            decimals: 2,
+            compact_bearing: true,
+            label_stations: true,
+            replace_existing: true,
+            include_summary_row: true,
+            include_coordinates: false,
+            include_curve_column: false,
+            angle_unit: survey::AngleUnit::DmsBearings,
+            language: survey::OutputLanguage::Spanish,
+            station_prefix: "E".to_string(),
+            cached_layout: None,
+            pending_table: Arc::new(Mutex::new(None)),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
+            shared_language: Arc::clone(&shared_lang),
+        };
+        let mut curr = HashMap::new();
+        curr.insert(
+            "title".to_string(),
+            DialogValue::Text("Rumbos y Distancias".to_string()),
+        );
+        curr.insert("station_prefix".to_string(), DialogValue::Text("E".to_string()));
+        let act = tbl_cmd.on_dialog_action(DialogEvent {
+            control_id: "language".to_string(),
+            action: "change".to_string(),
+            value: Some(DialogValue::Choice {
+                index: survey::OutputLanguage::English.choice_index(),
+                text: "English".to_string(),
+            }),
+            current_values: curr,
+        });
+        let DialogActionResponse::UpdateValues(upd) = act else {
+            panic!("expected UpdateValues on language switch");
+        };
+        assert_eq!(
+            upd.get("title"),
+            Some(&DialogValue::Text("Bearings and Distances".to_string()))
+        );
+        assert_eq!(
+            upd.get("station_prefix"),
+            Some(&DialogValue::Text("St.".to_string()))
+        );
+        assert_eq!(*shared_lang.lock().unwrap(), survey::OutputLanguage::English);
+
+        // Custom user title and station prefix are preserved across language switches.
+        let mut custom_curr = HashMap::new();
+        custom_curr.insert("title".to_string(), DialogValue::Text("Lote A-12".to_string()));
+        custom_curr.insert("station_prefix".to_string(), DialogValue::Text("Mo".to_string()));
+        let custom_act = tbl_cmd.on_dialog_action(DialogEvent {
+            control_id: "language".to_string(),
+            action: "change".to_string(),
+            value: Some(DialogValue::Choice {
+                index: survey::OutputLanguage::Portuguese.choice_index(),
+                text: "Português".to_string(),
+            }),
+            current_values: custom_curr,
+        });
+        assert!(matches!(custom_act, DialogActionResponse::None));
+        assert_eq!(tbl_cmd.title, "Lote A-12");
+        assert_eq!(tbl_cmd.station_prefix, "Mo");
     }
 }

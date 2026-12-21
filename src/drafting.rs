@@ -11,7 +11,7 @@ use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use ocs_plugin_api::host::acadrust::{Color, LineWeight, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, HostSettingValue, LayerConfig, PreviewWire, TableOperation};
 
-use crate::survey::{self, AngleUnit, AreaUnit, BearingFormat, Boundary};
+use crate::survey::{self, AngleUnit, AreaUnit, BearingFormat, Boundary, OutputLanguage};
 
 pub const XDATA_APP: &str = "OPENCAD_PROPERTY_LINES";
 pub const XDATA_META_APP: &str = "OPENCAD_PROPERTY_LINES_META";
@@ -30,7 +30,8 @@ const TAG_KIND_SETBACK: &str = "setback";
 
 #[derive(Debug, Clone)]
 pub struct SegmentGeometry {
-    pub station: String,
+    pub start_station: usize,
+    pub end_station: usize,
     pub start: [f64; 3],
     pub bulge: f64,
     pub chord_length: f64,
@@ -45,6 +46,10 @@ pub struct SegmentGeometry {
 }
 
 impl SegmentGeometry {
+    pub fn format_station(&self, prefix: &str) -> String {
+        survey::format_segment_station(prefix, self.start_station, self.end_station)
+    }
+
     pub fn display_distance(&self) -> f64 {
         if self.bulge.abs() > 1.0e-12 {
             self.arc_length
@@ -677,7 +682,8 @@ pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Ve
         let station_start = i + 1;
         let station_end = if closed && next == 0 { 1 } else { next + 1 };
         segments.push(SegmentGeometry {
-            station: format!("{station_start}-{station_end}"),
+            start_station: station_start,
+            end_station: station_end,
             start: a,
             bulge,
             chord_length: chord,
@@ -824,6 +830,7 @@ pub fn build_vertex_station_labels(
     segments: &[SegmentGeometry],
     layer: &str,
     text_height: f64,
+    station_prefix: &str,
 ) -> Vec<EntityType> {
     let (clean_pts, _) = dedup_polyline_points(points, bulges, closed);
     if clean_pts.len() < 2 {
@@ -831,7 +838,7 @@ pub fn build_vertex_station_labels(
     }
     let count = clean_pts.len();
     let mut entities = Vec::with_capacity(count);
-    let offset = text_height * 0.9;
+    let label_h = text_height * 0.9;
 
     for (i, pt) in clean_pts.iter().enumerate() {
         let prev_normal = if i > 0 {
@@ -857,15 +864,19 @@ pub fn build_vertex_station_labels(
             (None, Some(b)) => b,
             (None, None) => [1.0, 1.0],
         };
+        let text_val = survey::format_station_label(station_prefix, i + 1);
+        let extra_horiz =
+            (text_val.chars().count().saturating_sub(1) as f64) * 0.25 * dir[0].abs();
+        let offset = text_height * (1.0 + extra_horiz);
         let mut label = MText::with_value(
-            &(i + 1).to_string(),
+            &text_val,
             Vector3::new(
                 pt[0] + dir[0] * offset,
                 pt[1] + dir[1] * offset,
                 pt[2],
             ),
         )
-        .with_height(text_height * 0.9);
+        .with_height(label_h);
         label.common.layer = layer.to_string();
         label.common.linetype = "Continuous".to_string();
         label.attachment_point = AttachmentPoint::MiddleCenter;
@@ -879,26 +890,25 @@ pub fn build_vertex_station_labels(
     entities
 }
 
-pub fn effective_table_title(title: &str) -> &str {
+pub fn effective_table_title_for(title: &str, language: OutputLanguage) -> &str {
     let trimmed = title.trim();
     if trimmed.is_empty() {
-        "Rumbos y Distancias"
+        language.default_table_title()
     } else {
         trimmed
     }
 }
 
-fn table_direction_header(angle_unit: AngleUnit) -> &'static str {
-    match angle_unit {
-        AngleUnit::DmsBearings => "Rumbo",
-        AngleUnit::Gons => "Azimut (gon)",
-        AngleUnit::AzimuthDeg => "Azimut (°)",
-    }
+#[cfg(test)]
+pub fn effective_table_title(title: &str) -> &str {
+    effective_table_title_for(title, OutputLanguage::Spanish)
 }
 
 #[derive(Debug, Clone)]
 pub struct TableBuildOptions<'a> {
     pub title: &'a str,
+    pub language: OutputLanguage,
+    pub station_prefix: &'a str,
     pub text_height: f64,
     pub decimals: usize,
     pub compact_bearing: bool,
@@ -919,10 +929,24 @@ fn format_table_summary_text(opts: &TableBuildOptions<'_>) -> String {
             opts.decimals.max(4),
             true,
         );
-        format!("Perímetro: {perim} m  |  Área: {area_m2} m² ({area_ha} ha)")
+        opts.language.table_summary_closed(&perim, &area_m2, &area_ha)
     } else {
-        format!("Perímetro: {perim} m  |  Poligonal abierta")
+        opts.language.table_summary_open(&perim)
     }
+}
+
+fn table_headers(opts: &TableBuildOptions<'_>) -> Vec<&'static str> {
+    let mut headers: Vec<&'static str> = vec![opts.language.table_station_header()];
+    if opts.include_coordinates {
+        headers.push(opts.language.table_north_header());
+        headers.push(opts.language.table_east_header());
+    }
+    headers.push(opts.language.table_distance_header());
+    headers.push(opts.language.table_direction_header(opts.angle_unit));
+    if opts.include_curve_column {
+        headers.push(opts.language.table_curve_header());
+    }
+    headers
 }
 
 pub fn table_layout_metrics_with_options(
@@ -934,33 +958,25 @@ pub fn table_layout_metrics_with_options(
     } else {
         BearingFormat::Spaced
     };
-    let mut headers: Vec<&str> = vec!["Estación"];
-    if opts.include_coordinates {
-        headers.push("Norte (Y)");
-        headers.push("Este (X)");
-    }
-    headers.push("Distancia");
-    headers.push(table_direction_header(opts.angle_unit));
-    if opts.include_curve_column {
-        headers.push("Curva (R / Δ / C)");
-    }
+    let headers = table_headers(opts);
 
     let mut max_chars: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     let mut min_mults: Vec<f64> = Vec::with_capacity(headers.len());
-    min_mults.push(9.0); // Estación
+    min_mults.push(9.0); // Station
     if opts.include_coordinates {
-        min_mults.push(11.0); // Norte
-        min_mults.push(11.0); // Este
+        min_mults.push(11.0); // North
+        min_mults.push(11.0); // East
     }
-    min_mults.push(10.0); // Distancia
-    min_mults.push(13.5); // Dirección
+    min_mults.push(10.0); // Distance
+    min_mults.push(13.5); // Direction
     if opts.include_curve_column {
-        min_mults.push(16.0); // Curva
+        min_mults.push(16.0); // Curve
     }
 
     for seg in segments {
         let mut col = 0usize;
-        max_chars[col] = max_chars[col].max(seg.station.chars().count());
+        let st = seg.format_station(opts.station_prefix);
+        max_chars[col] = max_chars[col].max(st.chars().count());
         col += 1;
         if opts.include_coordinates {
             let north = format!("{:.*}", opts.decimals, seg.start[1]);
@@ -990,7 +1006,7 @@ pub fn table_layout_metrics_with_options(
         .map(|(&chars, &min_m)| (chars as f64 * char_w + 2.0 * h_margin).max(opts.text_height * min_m))
         .collect();
 
-    let title_text = effective_table_title(opts.title);
+    let title_text = effective_table_title_for(opts.title, opts.language);
     let mut wide_min =
         title_text.chars().count() as f64 * (opts.text_height * 1.15 * 0.95) + 2.0 * h_margin;
     if opts.include_summary_row {
@@ -1163,7 +1179,7 @@ pub fn build_bearings_table_with_options(
         ));
     }
 
-    let title_text = effective_table_title(opts.title);
+    let title_text = effective_table_title_for(opts.title, opts.language);
     set_styled_cell(
         &mut table,
         0,
@@ -1175,16 +1191,7 @@ pub fn build_bearings_table_with_options(
     );
     table.merge_cells(CellRange::new(0, 0, 0, num_cols - 1));
 
-    let mut headers: Vec<&str> = vec!["Estación"];
-    if opts.include_coordinates {
-        headers.push("Norte (Y)");
-        headers.push("Este (X)");
-    }
-    headers.push("Distancia");
-    headers.push(table_direction_header(opts.angle_unit));
-    if opts.include_curve_column {
-        headers.push("Curva (R / Δ / C)");
-    }
+    let headers = table_headers(opts);
     for (col_idx, header) in headers.iter().enumerate() {
         set_styled_cell(
             &mut table,
@@ -1205,11 +1212,12 @@ pub fn build_bearings_table_with_options(
     for (idx, seg) in segments.iter().enumerate() {
         let row_idx = idx + 2;
         let mut col = 0usize;
+        let station_str = seg.format_station(opts.station_prefix);
         set_styled_cell(
             &mut table,
             row_idx,
             col,
-            &seg.station,
+            &station_str,
             opts.text_height,
             CellAlignment::MiddleCenter,
             margin,
@@ -1303,6 +1311,8 @@ pub fn build_bearings_table(
 ) -> Table {
     let opts = TableBuildOptions {
         title,
+        language: OutputLanguage::Spanish,
+        station_prefix: "",
         text_height,
         decimals,
         compact_bearing,
@@ -1571,6 +1581,7 @@ pub fn build_dialog_sketch_preview(
     boundary: Option<&Boundary>,
     setback_overlay: Option<(&[[f64; 3]], &[f64])>,
     origin_offset: [f64; 2],
+    station_prefix: &str,
     width: f32,
     height: f32,
 ) -> Vec<SketchItem> {
@@ -1721,7 +1732,7 @@ pub fn build_dialog_sketch_preview(
             let sp = to_screen(pt[0], pt[1]);
             items.push(SketchItem::Text {
                 at: [sp[0] + 4.0, (sp[1] - 10.0).max(2.0)],
-                text: (i + 1).to_string(),
+                text: survey::format_station_label(station_prefix, i + 1),
                 size: 9.5,
                 color: if i == 0 {
                     Some([80, 220, 130])
