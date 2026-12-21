@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Bowditch Closure Adjustment">
+  <polygon points="5,18 19,18 18,6 7,7" stroke="#D4D6D9" stroke-width="1.75" stroke-dasharray="3.2 2" stroke-linejoin="round" fill="none"/>
+  <circle cx="5" cy="18" r="2.2" fill="#6DB7ED"/>
+  <circle cx="19" cy="18" r="1.7" fill="#D4D6D9"/>
+  <circle cx="18" cy="6" r="1.7" fill="#D4D6D9"/>
+  <circle cx="7" cy="7" r="1.7" fill="#D4D6D9"/>
+  <path d="M9.5 13.5 L12 15.8 L16.2 10.2" stroke="#6DB7ED" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

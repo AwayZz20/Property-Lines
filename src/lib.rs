@@ -1,12 +1,13 @@
 mod drafting;
 mod survey;
+mod tools;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use drafting::{
     ensure_property_line_layer, extract_polyline, make_property_polyline, read_table, table_record,
-    XDATA_APP,
+    XDATA_APP, XDATA_META_APP,
 };
 use ocs_plugin_api::dialog::{
     DialogActionResponse, DialogControl, DialogDef, DialogEvent, DialogResponse, DialogRow,
@@ -19,23 +20,60 @@ use ocs_plugin_api::host::{
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
 
-const TABLE_HEADER: &str = "Distance,N/S,Bearing,E/W,Type,Radius,L/R
-";
-const GONS_TABLE_HEADER: &str = "Distance,Gons,Type,Radius,L/R
-";
+const TABLE_HEADER: &str = "Distance,N/S,Bearing,E/W,Type,Radius,L/R\n";
+const GONS_TABLE_HEADER: &str = "Distance,Gons,Type,Radius,L/R\n";
+const AZIMUTH_DEG_TABLE_HEADER: &str = "Distance,Azimuth (deg),Type,Radius,L/R\n";
 const DIALOG_TABLE_ID: &str = "segments";
 const DIALOG_CLOSE_ID: &str = "close";
 const DIALOG_ANGLE_UNIT_ID: &str = "angle_unit";
-const DIALOG_WIDTH: f32 = 860.0;
+const DIALOG_PREVIEW_ID: &str = "preview";
+const DIALOG_SUMMARY_ID: &str = "live_summary";
+const DIALOG_BOWDITCH_ID: &str = "bowditch";
+const DIALOG_REFRESH_ID: &str = "refresh_ann";
+const DIALOG_WIDTH: f32 = 880.0;
+const TABLE_PREVIEW_W: f32 = 460.0;
+const TABLE_PREVIEW_H: f32 = 165.0;
+
+const DECLARATIONS_JSON: &str = r#"{
+  "context_menu": [
+    { "id": "pl_edit", "label": "Edit Property Line Table" },
+    { "id": "pl_tag", "label": "Tag Segments" },
+    { "id": "pl_area", "label": "Label Area" },
+    { "id": "pl_table", "label": "Insert Data Table" },
+    { "id": "pl_refresh", "label": "Refresh Linked Annotations" },
+    { "id": "pl_reverse", "label": "Reverse Direction (CW/CCW)" },
+    { "id": "pl_start", "label": "Set Station 1 Corner" },
+    { "id": "pl_setback", "label": "Create Setback (Retranqueo)" },
+    { "id": "pl_adjust", "label": "Adjust Closure (Bowditch)" },
+    { "id": "pl_export", "label": "Export CSV / Closure Report" }
+  ],
+  "xdata_properties": [
+    {
+      "app": "OPENCAD_PROPERTY_LINES_META",
+      "title": "Property Line",
+      "separator": "=",
+      "rows": [
+        { "key": "status", "label": "Status" },
+        { "key": "vertices", "label": "Vertices" },
+        { "key": "perimeter", "label": "Perimeter" },
+        { "key": "area_m2", "label": "Area (m²)" },
+        { "key": "area_ha", "label": "Area (ha)" },
+        { "key": "closure_gap", "label": "Closure Gap" },
+        { "key": "precision", "label": "Precision" },
+        { "key": "angle_unit", "label": "Angle Unit" }
+      ]
+    }
+  ]
+}"#;
 
 static MANIFEST: PluginManifest = PluginManifest {
     id: "opencad.property_lines",
     name: "Property Lines",
     version: env!("CARGO_PKG_VERSION"),
-    description: "Create, sketch, tag, and schedule parametric property lines",
+    description: "Create, sketch, adjust, setback, tag, schedule, and export parametric property lines",
     api_version: ApiVersion::CURRENT,
     ribbon_order: 60,
-    xdata_apps: &[XDATA_APP],
+    xdata_apps: &[XDATA_APP, XDATA_META_APP],
     command_prefixes: &["PL_"],
 };
 
@@ -111,7 +149,7 @@ impl CadModule for PropertyLinesModule {
                     ],
                 },
                 RibbonGroup {
-                    title: "Edit & Data",
+                    title: "Modify",
                     tools: vec![
                         RibbonItem::LargeTool(ToolDef {
                             id: "PL_EDIT",
@@ -119,6 +157,35 @@ impl CadModule for PropertyLinesModule {
                             icon: IconKind::Svg(include_bytes!("../icons/edit_table.svg")),
                             event: ModuleEvent::Command("PL_EDIT".to_string()),
                         }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "PL_ADJUST",
+                            label: "Bowditch",
+                            icon: IconKind::Svg(include_bytes!("../icons/adjust_bowditch.svg")),
+                            event: ModuleEvent::Command("PL_ADJUST".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "PL_REVERSE",
+                            label: "Reverse / St.1",
+                            icon: IconKind::Svg(include_bytes!("../icons/reverse_direction.svg")),
+                            event: ModuleEvent::Command("PL_REVERSE".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "PL_SETBACK",
+                            label: "Setback",
+                            icon: IconKind::Svg(include_bytes!("../icons/setback.svg")),
+                            event: ModuleEvent::Command("PL_SETBACK".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "PL_REFRESH",
+                            label: "Refresh Tags",
+                            icon: IconKind::Svg(include_bytes!("../icons/refresh_annotations.svg")),
+                            event: ModuleEvent::Command("PL_REFRESH".to_string()),
+                        }),
+                    ],
+                },
+                RibbonGroup {
+                    title: "Data",
+                    tools: vec![
                         RibbonItem::LargeTool(ToolDef {
                             id: "PL_IMPORT",
                             label: "Import CSV",
@@ -130,6 +197,12 @@ impl CadModule for PropertyLinesModule {
                                 extensions: vec!["csv".to_string()],
                             },
                         }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "PL_EXPORT",
+                            label: "Export / Report",
+                            icon: IconKind::Svg(include_bytes!("../icons/export_csv.svg")),
+                            event: ModuleEvent::Command("PL_EXPORT".to_string()),
+                        }),
                     ],
                 },
             ]
@@ -137,11 +210,12 @@ impl CadModule for PropertyLinesModule {
     }
 }
 
-struct PendingEdit {
-    handle: Handle,
-    origin: [f64; 3],
-    boundary: survey::Boundary,
-    table_csv: String,
+pub(crate) struct PendingEdit {
+    pub handle: Handle,
+    pub origin: [f64; 3],
+    pub boundary: survey::Boundary,
+    pub table_csv: String,
+    pub refresh_annotations: bool,
 }
 
 #[derive(Clone)]
@@ -164,6 +238,10 @@ struct PendingTableApply {
     decimals: usize,
     compact_bearing: bool,
     label_stations: bool,
+    replace_existing: bool,
+    include_summary_row: bool,
+    include_coordinates: bool,
+    include_curve_column: bool,
     angle_unit: survey::AngleUnit,
 }
 
@@ -174,6 +252,7 @@ struct PendingAreaApply {
     text: String,
     text_height: f64,
     replace_existing: bool,
+    saved_cfg: tools::SavedAreaConfig,
 }
 
 #[derive(Clone)]
@@ -192,6 +271,8 @@ struct PropertyLinesPlugin {
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
     pending_area: Arc<Mutex<Option<PendingAreaApply>>>,
     pending_north: Arc<Mutex<Option<PendingNorthApply>>>,
+    pending_export: Arc<Mutex<Option<tools::PendingExportApply>>>,
+    pending_setback: Arc<Mutex<Option<tools::PendingSetbackApply>>>,
     angle_unit: Arc<Mutex<survey::AngleUnit>>,
 }
 
@@ -201,6 +282,9 @@ impl BuiltinPlugin for PropertyLinesPlugin {
     }
     fn ribbon(&self) -> Box<dyn CadModule> {
         Box::new(PropertyLinesModule)
+    }
+    fn declarations(&self) -> Option<&'static str> {
+        Some(DECLARATIONS_JSON)
     }
 
     fn dispatch(&self, host: &mut dyn HostApi, command: &str) -> bool {
@@ -216,10 +300,7 @@ impl BuiltinPlugin for PropertyLinesPlugin {
             return true;
         }
         if trimmed.eq_ignore_ascii_case("PL_TABLE_MODE") {
-            let header = match self.current_angle_unit() {
-                survey::AngleUnit::DmsBearings => TABLE_HEADER,
-                survey::AngleUnit::Gons => GONS_TABLE_HEADER,
-            };
+            let header = header_for_angle_unit(self.current_angle_unit());
             return self.create_from_table(host, header);
         }
         if trimmed.eq_ignore_ascii_case("PL_SKETCH") {
@@ -251,6 +332,80 @@ impl BuiltinPlugin for PropertyLinesPlugin {
                     true
                 }
             };
+        }
+        if trimmed.eq_ignore_ascii_case("PL_EXPORT") {
+            self.export_selected(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_EXPORT_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.start_export_dialog(host, handle);
+            }
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_APPLY_EXPORT") {
+            self.apply_pending_export(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_ADJUST") {
+            self.adjust_selected(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_ADJUST_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.start_bowditch_dialog(host, handle);
+            }
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_REVERSE") {
+            self.reverse_selected(host, true);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_REVERSE_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.start_reverse_dialog(host, handle, true);
+            }
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_START_VERTEX") {
+            self.reverse_selected(host, false);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_START_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.start_reverse_dialog(host, handle, false);
+            }
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_SETBACK") {
+            self.setback_selected(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_SETBACK_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.start_setback_dialog(host, handle);
+            }
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_APPLY_SETBACK") {
+            self.apply_pending_setback(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_REFRESH") {
+            self.refresh_selected(host);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("PL_REFRESH_PICKED") {
+            let handles = self.take_pending_picks();
+            if let Some(&handle) = handles.first() {
+                self.refresh_annotations_for_handle(host, handle);
+            }
+            return true;
         }
         if trimmed.eq_ignore_ascii_case("PL_EDIT") {
             self.edit_selected(host);
@@ -340,6 +495,26 @@ impl BuiltinPlugin for PropertyLinesPlugin {
         self.edit_handle(host, handle);
         true
     }
+
+    fn on_context_menu(&mut self, host: &mut dyn HostApi, id: &str, handles: &[Handle]) -> bool {
+        let Some(target) = self.resolve_parcel_handle(host, handles) else {
+            return false;
+        };
+        match id {
+            "pl_edit" => self.edit_handle(host, target),
+            "pl_tag" => self.start_tag_dialog(host, target),
+            "pl_area" => self.start_area_label(host, target),
+            "pl_table" => self.start_schedule_table(host, target),
+            "pl_refresh" => self.refresh_annotations_for_handle(host, target),
+            "pl_reverse" => self.start_reverse_dialog(host, target, true),
+            "pl_start" => self.start_reverse_dialog(host, target, false),
+            "pl_setback" => self.start_setback_dialog(host, target),
+            "pl_adjust" => self.start_bowditch_dialog(host, target),
+            "pl_export" => self.start_export_dialog(host, target),
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl PropertyLinesPlugin {
@@ -415,11 +590,7 @@ impl PropertyLinesPlugin {
                 saved.clone()
             }
             Some(ref saved) => {
-                let unit = if survey::csv_uses_gons(saved) {
-                    survey::AngleUnit::Gons
-                } else {
-                    survey::AngleUnit::DmsBearings
-                };
+                let unit = survey::csv_angle_unit(saved);
                 host.push_info(
                     "Polyline geometry changed since last table edit; regenerated survey table from current geometry.",
                 );
@@ -428,6 +599,7 @@ impl PropertyLinesPlugin {
             None => table_from_polyline_with_unit(&points, &bulges, was_closed, fallback_unit),
         };
         let (angle_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(&csv);
+        let has_linked = self.has_any_linked_annotations(host, handle);
         if let Ok(mut slot) = self.pending_edit.lock() {
             *slot = None;
         }
@@ -437,6 +609,8 @@ impl PropertyLinesPlugin {
             rows,
             close_polygon,
             angle_unit,
+            refresh_annotations: has_linked,
+            show_refresh_option: has_linked,
             error: None,
             active: true,
             pending_edit: Arc::clone(&self.pending_edit),
@@ -481,11 +655,25 @@ impl PropertyLinesPlugin {
             );
         }
         let record = table_record(&pending.table_csv);
+        let unit = survey::csv_angle_unit(&pending.table_csv);
+        let meta_record = drafting::build_meta_record(
+            &pending.boundary,
+            unit,
+            entity.common().extended_data.get_record(XDATA_META_APP),
+        );
         updated.common.extended_data.upsert_record(record.clone());
+        updated.common.extended_data.upsert_record(meta_record.clone());
         host.begin_undo_group("Edit Property Line Table");
         let updated_ok = host.update_entity(EntityType::LwPolyline(updated));
         if updated_ok {
             let xdata_ok = host.write_record(pending.handle, record);
+            let _ = host.write_record(pending.handle, meta_record);
+            if pending.refresh_annotations {
+                let refreshed = self.refresh_linked_annotations_in_undo(host, pending.handle);
+                if refreshed > 0 {
+                    host.push_info(&format!("Refreshed {refreshed} linked annotation group(s)."));
+                }
+            }
             host.bump_geometry();
             host.set_dirty();
             host.push_info(&format_boundary_summary(&pending.boundary));
@@ -536,25 +724,27 @@ impl PropertyLinesPlugin {
         }
         let default_height = drafting::default_annotation_height(&points);
         let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
-            .map(|csv| {
-                if survey::csv_uses_gons(&csv) {
-                    survey::AngleUnit::Gons
-                } else {
-                    survey::AngleUnit::DmsBearings
-                }
-            })
+            .map(|csv| survey::csv_angle_unit(&csv))
             .unwrap_or_else(|| self.current_angle_unit());
+        let saved = drafting::read_meta_value(
+            entity.common().extended_data.get_record(XDATA_META_APP),
+            "cfg_tag",
+        )
+        .and_then(tools::SavedTagConfig::decode);
         if let Ok(mut slot) = self.pending_tag.lock() {
             *slot = None;
         }
         host.start_interactive(Box::new(TagOptionsCommand {
             handle,
-            text_height: default_height,
-            unit_suffix: "m".to_string(),
-            decimals: 2,
-            include_tick: true,
+            text_height: saved.as_ref().map(|c| c.text_height).unwrap_or(default_height),
+            unit_suffix: saved
+                .as_ref()
+                .map(|c| c.unit_suffix.clone())
+                .unwrap_or_else(|| "m".to_string()),
+            decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
+            include_tick: saved.as_ref().map(|c| c.include_tick).unwrap_or(true),
             replace_existing: true,
-            angle_unit: default_unit,
+            angle_unit: saved.as_ref().map(|c| c.angle_unit).unwrap_or(default_unit),
             error: None,
             active: true,
             pending_tag: Arc::clone(&self.pending_tag),
@@ -598,6 +788,21 @@ impl PropertyLinesPlugin {
             pending.include_tick,
             pending.angle_unit,
         );
+        let boundary = survey::boundary_from_points(&points, &bulges, closed);
+        let cfg = tools::SavedTagConfig {
+            text_height: pending.text_height,
+            decimals: pending.decimals,
+            unit_suffix: pending.unit_suffix.clone(),
+            include_tick: pending.include_tick,
+            angle_unit: pending.angle_unit,
+        };
+        let meta = drafting::upsert_meta_kv(
+            entity.common().extended_data.get_record(XDATA_META_APP),
+            &boundary,
+            pending.angle_unit,
+            "cfg_tag",
+            &cfg.encode(),
+        );
         host.begin_undo_group("Tag Property Line Segments");
         if pending.replace_existing {
             drafting::remove_existing_annotations(
@@ -607,6 +812,7 @@ impl PropertyLinesPlugin {
             );
         }
         host.add_entities(new_entities);
+        let _ = host.write_record(pending.handle, meta);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -650,28 +856,48 @@ impl PropertyLinesPlugin {
         }
         let default_height = drafting::default_annotation_height(&points);
         let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
-            .map(|csv| {
-                if survey::csv_uses_gons(&csv) {
-                    survey::AngleUnit::Gons
-                } else {
-                    survey::AngleUnit::DmsBearings
-                }
-            })
+            .map(|csv| survey::csv_angle_unit(&csv))
             .unwrap_or_else(|| self.current_angle_unit());
+        let has_arcs = segments.iter().any(|s| s.radius.is_some());
+        let boundary = survey::boundary_from_points(&points, &bulges, closed);
+        let total_perimeter = survey::boundary_perimeter(&boundary);
+        let saved = drafting::read_meta_value(
+            entity.common().extended_data.get_record(XDATA_META_APP),
+            "cfg_table",
+        )
+        .and_then(tools::SavedTableConfig::decode);
         if let Ok(mut slot) = self.pending_table.lock() {
             *slot = None;
         }
         host.start_interactive(Box::new(ScheduleTableCommand {
             handle,
             segments,
+            closed_area: boundary.area,
+            total_perimeter,
             error: None,
             stage: ScheduleTableStage::Dialog,
-            title: "Rumbos y Distancias".to_string(),
-            text_height: default_height,
-            decimals: 2,
-            compact_bearing: true,
-            label_stations: true,
-            angle_unit: default_unit,
+            title: saved
+                .as_ref()
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "Rumbos y Distancias".to_string()),
+            text_height: saved.as_ref().map(|c| c.text_height).unwrap_or(default_height),
+            decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
+            compact_bearing: saved.as_ref().map(|c| c.compact_bearing).unwrap_or(true),
+            label_stations: saved.as_ref().map(|c| c.label_stations).unwrap_or(true),
+            replace_existing: true,
+            include_summary_row: saved
+                .as_ref()
+                .map(|c| c.include_summary_row)
+                .unwrap_or(true),
+            include_coordinates: saved
+                .as_ref()
+                .map(|c| c.include_coordinates)
+                .unwrap_or(false),
+            include_curve_column: saved
+                .as_ref()
+                .map(|c| c.include_curve_column)
+                .unwrap_or(has_arcs),
+            angle_unit: saved.as_ref().map(|c| c.angle_unit).unwrap_or(default_unit),
             cached_layout: None,
             pending_table: Arc::clone(&self.pending_table),
             shared_unit: Arc::clone(&self.angle_unit),
@@ -704,16 +930,25 @@ impl PropertyLinesPlugin {
         } else {
             entity.common().layer.clone()
         };
-        let table = drafting::build_bearings_table(
+        let boundary = survey::boundary_from_points(&points, &bulges, closed);
+        let opts = drafting::TableBuildOptions {
+            title: &pending.title,
+            text_height: pending.text_height,
+            decimals: pending.decimals,
+            compact_bearing: pending.compact_bearing,
+            angle_unit: pending.angle_unit,
+            include_summary_row: pending.include_summary_row,
+            include_coordinates: pending.include_coordinates,
+            include_curve_column: pending.include_curve_column,
+            closed_area: boundary.area,
+            total_perimeter: survey::boundary_perimeter(&boundary),
+        };
+        let table = drafting::build_bearings_table_with_options(
             Some(pending.handle),
             &segments,
-            &pending.title,
+            &opts,
             pending.insertion,
             &layer,
-            pending.text_height,
-            pending.decimals,
-            pending.compact_bearing,
-            pending.angle_unit,
             None,
         );
         let mut to_add = if pending.label_stations {
@@ -731,7 +966,33 @@ impl PropertyLinesPlugin {
         };
         to_add.push(EntityType::Table(Box::new(table)));
 
+        let cfg = tools::SavedTableConfig {
+            title: pending.title.clone(),
+            text_height: pending.text_height,
+            decimals: pending.decimals,
+            compact_bearing: pending.compact_bearing,
+            label_stations: pending.label_stations,
+            angle_unit: pending.angle_unit,
+            include_summary_row: pending.include_summary_row,
+            include_coordinates: pending.include_coordinates,
+            include_curve_column: pending.include_curve_column,
+        };
+        let meta = drafting::upsert_meta_kv(
+            entity.common().extended_data.get_record(XDATA_META_APP),
+            &boundary,
+            pending.angle_unit,
+            "cfg_table",
+            &cfg.encode(),
+        );
+
         host.begin_undo_group("Insert Property Line Data Table");
+        if pending.replace_existing {
+            drafting::remove_existing_annotations(
+                host,
+                pending.handle,
+                drafting::cleanup_kinds_for_table(),
+            );
+        }
         if pending.label_stations {
             drafting::remove_existing_annotations(
                 host,
@@ -740,6 +1001,7 @@ impl PropertyLinesPlugin {
             );
         }
         host.add_entities(to_add);
+        let _ = host.write_record(pending.handle, meta);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -794,8 +1056,13 @@ impl PropertyLinesPlugin {
             host.push_error("The selected polyline encloses zero area.");
             return;
         }
-        let centroid = drafting::parcel_centroid(&points).unwrap_or(points[0]);
+        let centroid = drafting::parcel_centroid_with_bulges(&points, &bulges).unwrap_or(points[0]);
         let default_height = drafting::default_annotation_height(&points) * 1.25;
+        let saved = drafting::read_meta_value(
+            entity.common().extended_data.get_record(XDATA_META_APP),
+            "cfg_area",
+        )
+        .and_then(tools::SavedAreaConfig::decode);
         if let Ok(mut slot) = self.pending_area.lock() {
             *slot = None;
         }
@@ -804,10 +1071,23 @@ impl PropertyLinesPlugin {
             stage: AreaStage::Dialog,
             area_m2,
             centroid,
-            prefix: "Área:".to_string(),
-            unit: "m²".to_string(),
-            text_height: default_height,
-            decimals: 2,
+            prefix: saved
+                .as_ref()
+                .map(|c| c.prefix.clone())
+                .unwrap_or_else(|| "Área:".to_string()),
+            unit: saved
+                .as_ref()
+                .map(|c| c.custom_symbol.clone())
+                .unwrap_or_default(),
+            primary_unit: saved
+                .as_ref()
+                .map(|c| c.primary_unit)
+                .unwrap_or(survey::AreaUnit::SquareMeters),
+            secondary_unit: saved.as_ref().and_then(|c| c.secondary_unit),
+            use_grouping: saved.as_ref().map(|c| c.use_grouping).unwrap_or(true),
+            two_lines: saved.as_ref().map(|c| c.two_lines).unwrap_or(false),
+            text_height: saved.as_ref().map(|c| c.text_height).unwrap_or(default_height),
+            decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
             auto_center: false,
             replace_existing: true,
             cached_text: String::new(),
@@ -837,6 +1117,19 @@ impl PropertyLinesPlugin {
             &pending.text,
             pending.text_height,
         );
+        let meta_opt = extract_polyline(&entity).ok().map(|(pts, bulges, closed)| {
+            let boundary = survey::boundary_from_points(&pts, &bulges, closed);
+            let unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+                .map(|csv| survey::csv_angle_unit(&csv))
+                .unwrap_or_else(|| self.current_angle_unit());
+            drafting::upsert_meta_kv(
+                entity.common().extended_data.get_record(XDATA_META_APP),
+                &boundary,
+                unit,
+                "cfg_area",
+                &pending.saved_cfg.encode(),
+            )
+        });
         host.begin_undo_group("Label Property Line Area");
         if pending.replace_existing {
             drafting::remove_existing_annotations(
@@ -846,6 +1139,9 @@ impl PropertyLinesPlugin {
             );
         }
         host.add_entity(label_entity);
+        if let Some(meta) = meta_opt {
+            let _ = host.write_record(pending.handle, meta);
+        }
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -901,7 +1197,9 @@ impl PropertyLinesPlugin {
         host.set_dirty();
         host.end_undo_group();
         let rot_text = match pending.angle_unit {
-            survey::AngleUnit::DmsBearings => format!("{:.1}°", pending.rotation_deg),
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => {
+                format!("{:.1}°", pending.rotation_deg)
+            }
             survey::AngleUnit::Gons => {
                 let gons = pending.rotation_deg * (400.0 / 360.0);
                 format!("{gons:.4} gon ({:.1}°)", pending.rotation_deg)
@@ -911,6 +1209,601 @@ impl PropertyLinesPlugin {
             "Inserted North arrow block '{block_name}' on layer '{layer}' (scale {:.2}, rotation {rot_text}).",
             pending.scale
         ));
+    }
+
+    fn resolve_parcel_handle(&self, host: &dyn HostApi, handles: &[Handle]) -> Option<Handle> {
+        // 1. Prefer an entity carrying a Property Line CSV table directly.
+        for &h in handles {
+            if let Some(e) = host.document().get_entity(h) {
+                if read_table(e.common().extended_data.get_record(XDATA_APP)).is_some() {
+                    return Some(h);
+                }
+            }
+        }
+        // 2. If user right-clicked an annotation (tag/area/table/station), resolve its owner.
+        for &h in handles {
+            if let Some(e) = host.document().get_entity(h) {
+                if let Some(owner) = drafting::resolve_annotation_owner(host, e) {
+                    return Some(owner);
+                }
+            }
+        }
+        // 3. Fallback to any planar polyline in selection.
+        for &h in handles {
+            if let Some(e) = host.document().get_entity(h) {
+                if extract_polyline(e).is_ok() {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
+    fn has_any_linked_annotations(&self, host: &dyn HostApi, handle: Handle) -> bool {
+        drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_tags())
+            || drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_area())
+            || drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_table())
+            || drafting::has_annotations_of_kind(
+                host,
+                handle,
+                drafting::cleanup_kinds_for_stations(),
+            )
+    }
+
+    fn export_selected(&self, host: &mut dyn HostApi) {
+        let handles = host.selection();
+        match handles.as_slice() {
+            [] => {
+                host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
+                    "Select a property line polyline to export CSV / closure report:",
+                    "PL_EXPORT_PICKED",
+                    Arc::clone(&self.pending_pick),
+                )));
+            }
+            [handle] => self.start_export_dialog(host, *handle),
+            _ => host.push_error("Select a single polyline, then click Export / Report."),
+        }
+    }
+
+    fn start_export_dialog(&self, host: &mut dyn HostApi, handle: Handle) {
+        let Some(entity) = host.document().get_entity(handle).cloned() else {
+            host.push_error("The selected entity no longer exists.");
+            return;
+        };
+        let (points, bulges, closed) = match extract_polyline(&entity) {
+            Ok(geom) => geom,
+            Err(error) => {
+                host.push_error(&error);
+                return;
+            }
+        };
+        let saved_csv = read_table(entity.common().extended_data.get_record(XDATA_APP));
+        let unit = saved_csv
+            .as_deref()
+            .map(survey::csv_angle_unit)
+            .unwrap_or_else(|| self.current_angle_unit());
+        let closure = saved_csv
+            .as_deref()
+            .filter(|csv| xdata_matches_geometry(csv, &points, &bulges, closed))
+            .and_then(|csv| survey::closure_report_from_csv(csv).ok())
+            .unwrap_or_else(|| {
+                let b = survey::boundary_from_points(&points, &bulges, closed);
+                survey::closure_report_from_boundary(&b)
+            });
+        if let Ok(mut slot) = self.pending_export.lock() {
+            *slot = None;
+        }
+        host.start_interactive(Box::new(tools::ExportReportCommand {
+            points,
+            bulges,
+            closed,
+            angle_unit: unit,
+            closure,
+            csv_path: String::new(),
+            save_txt: true,
+            error: None,
+            active: true,
+            pending_export: Arc::clone(&self.pending_export),
+            shared_unit: Arc::clone(&self.angle_unit),
+        }));
+    }
+
+    fn apply_pending_export(&self, host: &mut dyn HostApi) {
+        let pending = self
+            .pending_export
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(pending) = pending else {
+            return;
+        };
+        if let Err(err) = std::fs::write(&pending.csv_path, &pending.csv_content) {
+            host.push_error(&format!("Could not write {}: {err}", pending.csv_path));
+            return;
+        }
+        host.push_info(&format!("Exported Property Line CSV to '{}'.", pending.csv_path));
+        if let Some((txt_path, txt_body)) = pending.report_txt {
+            match std::fs::write(&txt_path, txt_body) {
+                Ok(()) => host.push_info(&format!("Saved closure report to '{txt_path}'.")),
+                Err(err) => host.push_error(&format!("CSV saved, but could not write '{txt_path}': {err}")),
+            }
+        }
+    }
+
+    fn adjust_selected(&self, host: &mut dyn HostApi) {
+        let handles = host.selection();
+        match handles.as_slice() {
+            [] => {
+                host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
+                    "Select an open or imperfect property line for Bowditch closure adjustment:",
+                    "PL_ADJUST_PICKED",
+                    Arc::clone(&self.pending_pick),
+                )));
+            }
+            [handle] => self.start_bowditch_dialog(host, *handle),
+            _ => host.push_error("Select a single polyline, then click Bowditch."),
+        }
+    }
+
+    fn start_bowditch_dialog(&self, host: &mut dyn HostApi, handle: Handle) {
+        let Some(entity) = host.document().get_entity(handle).cloned() else {
+            host.push_error("The selected entity no longer exists.");
+            return;
+        };
+        if host
+            .document()
+            .layers
+            .get(&entity.common().layer)
+            .is_some_and(|layer| layer.is_locked())
+        {
+            host.push_error(&format!(
+                "Layer '{}' is locked; unlock it before adjusting the property line.",
+                entity.common().layer
+            ));
+            return;
+        }
+        let (points, bulges, closed) = match extract_polyline(&entity) {
+            Ok(geom) => geom,
+            Err(error) => {
+                host.push_error(&error);
+                return;
+            }
+        };
+        let fallback_unit = self.current_angle_unit();
+        let saved_csv = read_table(entity.common().extended_data.get_record(XDATA_APP));
+        let csv = match saved_csv {
+            Some(ref saved) if xdata_matches_geometry(saved, &points, &bulges, closed) => {
+                saved.clone()
+            }
+            Some(ref saved) => {
+                table_from_polyline_with_unit(&points, &bulges, closed, survey::csv_angle_unit(saved))
+            }
+            None => table_from_polyline_with_unit(&points, &bulges, closed, fallback_unit),
+        };
+        let (adjusted_csv, adjusted_boundary, before_report) = match survey::bowditch_adjust_csv(&csv) {
+            Ok(res) => res,
+            Err(err) => {
+                host.push_error(&err);
+                return;
+            }
+        };
+        let has_linked = self.has_any_linked_annotations(host, handle);
+        if let Ok(mut slot) = self.pending_edit.lock() {
+            *slot = None;
+        }
+        host.start_interactive(Box::new(tools::BowditchAdjustCommand {
+            handle,
+            origin: points[0],
+            adjusted_csv,
+            adjusted_boundary,
+            before_report,
+            refresh_annotations: has_linked,
+            active: true,
+            pending_edit: Arc::clone(&self.pending_edit),
+        }));
+    }
+
+    fn reverse_selected(&self, host: &mut dyn HostApi, reverse_default: bool) {
+        let handles = host.selection();
+        match handles.as_slice() {
+            [] => {
+                let cmd = if reverse_default {
+                    "PL_REVERSE_PICKED"
+                } else {
+                    "PL_START_PICKED"
+                };
+                host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
+                    "Select a property line polyline to reverse direction or set Station 1:",
+                    cmd,
+                    Arc::clone(&self.pending_pick),
+                )));
+            }
+            [handle] => self.start_reverse_dialog(host, *handle, reverse_default),
+            _ => host.push_error("Select a single polyline, then click Reverse / St.1."),
+        }
+    }
+
+    fn start_reverse_dialog(
+        &self,
+        host: &mut dyn HostApi,
+        handle: Handle,
+        reverse_default: bool,
+    ) {
+        let Some(entity) = host.document().get_entity(handle).cloned() else {
+            host.push_error("The selected entity no longer exists.");
+            return;
+        };
+        if host
+            .document()
+            .layers
+            .get(&entity.common().layer)
+            .is_some_and(|layer| layer.is_locked())
+        {
+            host.push_error(&format!(
+                "Layer '{}' is locked; unlock it before modifying the property line.",
+                entity.common().layer
+            ));
+            return;
+        }
+        let (points, bulges, closed) = match extract_polyline(&entity) {
+            Ok(geom) => geom,
+            Err(error) => {
+                host.push_error(&error);
+                return;
+            }
+        };
+        let (clean_pts, clean_bulges) = drafting::dedup_polyline_points(&points, &bulges, closed);
+        if clean_pts.len() < 2 {
+            host.push_error("The selected polyline does not contain enough vertices.");
+            return;
+        }
+        let unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+            .map(|csv| survey::csv_angle_unit(&csv))
+            .unwrap_or_else(|| self.current_angle_unit());
+        let has_linked = self.has_any_linked_annotations(host, handle);
+        if let Ok(mut slot) = self.pending_edit.lock() {
+            *slot = None;
+        }
+        host.start_interactive(Box::new(tools::ReverseDirectionCommand {
+            handle,
+            points: clean_pts,
+            bulges: clean_bulges,
+            closed,
+            angle_unit: unit,
+            reverse: reverse_default,
+            start_index: 0,
+            refresh_annotations: has_linked,
+            active: true,
+            pending_edit: Arc::clone(&self.pending_edit),
+        }));
+    }
+
+    fn setback_selected(&self, host: &mut dyn HostApi) {
+        let handles = host.selection();
+        match handles.as_slice() {
+            [] => {
+                host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
+                    "Select a closed property line polyline to create setbacks (retranqueos):",
+                    "PL_SETBACK_PICKED",
+                    Arc::clone(&self.pending_pick),
+                )));
+            }
+            [handle] => self.start_setback_dialog(host, *handle),
+            _ => host.push_error("Select a single closed polyline, then click Setback."),
+        }
+    }
+
+    fn start_setback_dialog(&self, host: &mut dyn HostApi, handle: Handle) {
+        let Some(entity) = host.document().get_entity(handle).cloned() else {
+            host.push_error("The selected entity no longer exists.");
+            return;
+        };
+        let (points, bulges, closed) = match extract_polyline(&entity) {
+            Ok(geom) => geom,
+            Err(error) => {
+                host.push_error(&error);
+                return;
+            }
+        };
+        let (clean_pts, clean_bulges) = drafting::dedup_polyline_points(&points, &bulges, true);
+        let endpoints_meet = points.len() >= 3
+            && (points[0][0] - points.last().unwrap()[0])
+                .hypot(points[0][1] - points.last().unwrap()[1])
+                <= 1.0e-4;
+        if !closed && !endpoints_meet {
+            host.push_error("Setbacks require a closed property line polyline.");
+            return;
+        }
+        let boundary = survey::boundary_from_points(&clean_pts, &clean_bulges, true);
+        let Some(original_area_m2) = boundary.area.filter(|a| a.is_finite() && *a > 1.0e-9) else {
+            host.push_error("The selected property line encloses zero area.");
+            return;
+        };
+        let segments = drafting::extract_segments(&clean_pts, &clean_bulges, true);
+        if segments.len() < 3 {
+            host.push_error("At least 3 non-zero segments are required for setbacks.");
+            return;
+        }
+        let unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+            .map(|csv| survey::csv_angle_unit(&csv))
+            .unwrap_or_else(|| self.current_angle_unit());
+        let min_seg = segments
+            .iter()
+            .map(|s| s.chord_length)
+            .fold(f64::INFINITY, f64::min);
+        let default_sb = ((min_seg * 0.15).clamp(0.5, 3.0) * 2.0).round() / 2.0;
+        let rows = tools::SetbackCommand::build_rows(&segments, unit, default_sb);
+        let text_height = drafting::default_annotation_height(&clean_pts);
+        if let Ok(mut slot) = self.pending_setback.lock() {
+            *slot = None;
+        }
+        host.start_interactive(Box::new(tools::SetbackCommand {
+            handle,
+            points: clean_pts,
+            bulges: clean_bulges,
+            original_area_m2,
+            uniform_dist: default_sb,
+            rows,
+            replace_existing: true,
+            label_area: true,
+            text_height,
+            error: None,
+            active: true,
+            pending_setback: Arc::clone(&self.pending_setback),
+        }));
+    }
+
+    fn apply_pending_setback(&self, host: &mut dyn HostApi) {
+        let pending = self
+            .pending_setback
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(pending) = pending else {
+            return;
+        };
+        let layer = drafting::ensure_setback_layer(host);
+        let poly = drafting::make_setback_polyline(
+            pending.owner,
+            &pending.points,
+            &pending.bulges,
+            &layer,
+        );
+        let mut to_add = vec![EntityType::LwPolyline(poly)];
+        if pending.label_area {
+            let center = drafting::parcel_centroid_with_bulges(&pending.points, &pending.bulges)
+                .unwrap_or(pending.points[0]);
+            let text = format!(
+                "Área edificable: {} m²",
+                survey::format_grouped_number(pending.buildable_area_m2, 2, true)
+            );
+            to_add.push(drafting::build_setback_area_label_entity(
+                pending.owner,
+                center,
+                &layer,
+                &text,
+                pending.text_height,
+            ));
+        }
+        host.begin_undo_group("Create Property Line Setback");
+        if pending.replace_existing {
+            drafting::remove_existing_annotations(
+                host,
+                pending.owner,
+                drafting::cleanup_kinds_for_setback(),
+            );
+        }
+        host.add_entities(to_add);
+        host.bump_geometry();
+        host.set_dirty();
+        host.end_undo_group();
+        host.push_info(&format!(
+            "Created setback on layer '{layer}' (buildable area: {} m²).",
+            survey::format_grouped_number(pending.buildable_area_m2, 2, true)
+        ));
+    }
+
+    fn refresh_selected(&self, host: &mut dyn HostApi) {
+        let handles = host.selection();
+        match handles.as_slice() {
+            [] => {
+                host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
+                    "Select a property line polyline to refresh its linked annotations:",
+                    "PL_REFRESH_PICKED",
+                    Arc::clone(&self.pending_pick),
+                )));
+            }
+            [handle] => self.refresh_annotations_for_handle(host, *handle),
+            _ => host.push_error("Select a single polyline, then click Refresh Tags."),
+        }
+    }
+
+    fn refresh_annotations_for_handle(&self, host: &mut dyn HostApi, handle: Handle) {
+        if host.document().get_entity(handle).is_none() {
+            host.push_error("The selected entity no longer exists.");
+            return;
+        }
+        host.begin_undo_group("Refresh Property Line Annotations");
+        let refreshed = self.refresh_linked_annotations_in_undo(host, handle);
+        if refreshed > 0 {
+            host.bump_geometry();
+            host.set_dirty();
+            host.push_info(&format!(
+                "Refreshed {refreshed} linked annotation group(s) on the property line."
+            ));
+        } else {
+            host.push_info("No linked tags, area label, stations, or table found on this property line.");
+        }
+        host.end_undo_group();
+    }
+
+    fn refresh_linked_annotations_in_undo(&self, host: &mut dyn HostApi, handle: Handle) -> usize {
+        let Some(entity) = host.document().get_entity(handle).cloned() else {
+            return 0;
+        };
+        let Ok((points, bulges, closed)) = extract_polyline(&entity) else {
+            return 0;
+        };
+        let segments = drafting::extract_segments(&points, &bulges, closed);
+        if segments.is_empty() {
+            return 0;
+        }
+        let layer = if entity.common().layer.trim().is_empty() {
+            ensure_property_line_layer(host)
+        } else {
+            entity.common().layer.clone()
+        };
+        let meta_rec = entity.common().extended_data.get_record(XDATA_META_APP);
+        let default_height = drafting::default_annotation_height(&points);
+        let default_unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+            .map(|csv| survey::csv_angle_unit(&csv))
+            .unwrap_or_else(|| self.current_angle_unit());
+        let boundary = survey::boundary_from_points(&points, &bulges, closed);
+
+        let mut groups_refreshed = 0usize;
+        let mut to_add: Vec<EntityType> = Vec::new();
+
+        // 1. Segment tags
+        if drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_tags()) {
+            let cfg = drafting::read_meta_value(meta_rec, "cfg_tag")
+                .and_then(tools::SavedTagConfig::decode)
+                .unwrap_or(tools::SavedTagConfig {
+                    text_height: default_height,
+                    decimals: 2,
+                    unit_suffix: "m".to_string(),
+                    include_tick: true,
+                    angle_unit: default_unit,
+                });
+            drafting::remove_existing_annotations(host, handle, drafting::cleanup_kinds_for_tags());
+            to_add.extend(drafting::build_segment_tag_entities(
+                handle,
+                &segments,
+                &layer,
+                cfg.text_height,
+                cfg.decimals,
+                &cfg.unit_suffix,
+                cfg.include_tick,
+                cfg.angle_unit,
+            ));
+            groups_refreshed += 1;
+        }
+
+        // 2. Area label (if parcel is closed / has area)
+        if drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_area()) {
+            if let Some(area_m2) = boundary.area.filter(|a| a.is_finite() && *a > 1.0e-9) {
+                let cfg = drafting::read_meta_value(meta_rec, "cfg_area")
+                    .and_then(tools::SavedAreaConfig::decode)
+                    .unwrap_or(tools::SavedAreaConfig {
+                        text_height: default_height * 1.25,
+                        decimals: 2,
+                        prefix: "Área:".to_string(),
+                        primary_unit: survey::AreaUnit::SquareMeters,
+                        custom_symbol: String::new(),
+                        secondary_unit: None,
+                        use_grouping: true,
+                        two_lines: false,
+                    });
+                let pos = drafting::parcel_centroid_with_bulges(&points, &bulges)
+                    .or_else(|| drafting::find_existing_annotation_insertion(host, handle, "area"))
+                    .unwrap_or(points[0]);
+                drafting::remove_existing_annotations(
+                    host,
+                    handle,
+                    drafting::cleanup_kinds_for_area(),
+                );
+                to_add.push(drafting::build_area_label_entity(
+                    handle,
+                    pos,
+                    &layer,
+                    &cfg.format_area(area_m2),
+                    cfg.text_height,
+                ));
+                groups_refreshed += 1;
+            }
+        }
+
+        // 3. Vertex station labels
+        let has_stations =
+            drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_stations());
+        let saved_table = drafting::read_meta_value(meta_rec, "cfg_table")
+            .and_then(tools::SavedTableConfig::decode);
+        if has_stations {
+            let st_height = saved_table
+                .as_ref()
+                .map(|c| c.text_height)
+                .unwrap_or(default_height);
+            drafting::remove_existing_annotations(
+                host,
+                handle,
+                drafting::cleanup_kinds_for_stations(),
+            );
+            to_add.extend(drafting::build_vertex_station_labels(
+                handle,
+                &points,
+                &bulges,
+                closed,
+                &segments,
+                &layer,
+                st_height,
+            ));
+            groups_refreshed += 1;
+        }
+
+        // 4. Data Table (re-placed at its previous insertion point!)
+        if let Some(table_pos) = drafting::find_existing_annotation_insertion(host, handle, "table") {
+            let has_arcs = segments.iter().any(|s| s.radius.is_some());
+            let cfg = saved_table.unwrap_or(tools::SavedTableConfig {
+                title: "Rumbos y Distancias".to_string(),
+                text_height: default_height,
+                decimals: 2,
+                compact_bearing: true,
+                label_stations: has_stations,
+                angle_unit: default_unit,
+                include_summary_row: true,
+                include_coordinates: false,
+                include_curve_column: has_arcs,
+            });
+            let opts = drafting::TableBuildOptions {
+                title: &cfg.title,
+                text_height: cfg.text_height,
+                decimals: cfg.decimals,
+                compact_bearing: cfg.compact_bearing,
+                angle_unit: cfg.angle_unit,
+                include_summary_row: cfg.include_summary_row,
+                include_coordinates: cfg.include_coordinates,
+                include_curve_column: cfg.include_curve_column,
+                closed_area: boundary.area,
+                total_perimeter: survey::boundary_perimeter(&boundary),
+            };
+            drafting::remove_existing_annotations(
+                host,
+                handle,
+                drafting::cleanup_kinds_for_table(),
+            );
+            let table = drafting::build_bearings_table_with_options(
+                Some(handle),
+                &segments,
+                &opts,
+                table_pos,
+                &layer,
+                None,
+            );
+            to_add.push(EntityType::Table(Box::new(table)));
+            groups_refreshed += 1;
+        }
+
+        if !to_add.is_empty() {
+            host.add_entities(to_add);
+        }
+        groups_refreshed
+    }
+}
+
+fn header_for_angle_unit(unit: survey::AngleUnit) -> &'static str {
+    match unit {
+        survey::AngleUnit::DmsBearings => TABLE_HEADER,
+        survey::AngleUnit::Gons => GONS_TABLE_HEADER,
+        survey::AngleUnit::AzimuthDeg => AZIMUTH_DEG_TABLE_HEADER,
     }
 }
 
@@ -981,16 +1874,13 @@ fn table_from_polyline(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Str
     table_from_polyline_with_unit(points, bulges, closed, survey::AngleUnit::DmsBearings)
 }
 
-fn table_from_polyline_with_unit(
+pub(crate) fn table_from_polyline_with_unit(
     points: &[[f64; 3]],
     bulges: &[f64],
     closed: bool,
     angle_unit: survey::AngleUnit,
 ) -> String {
-    let mut csv = String::from(match angle_unit {
-        survey::AngleUnit::DmsBearings => TABLE_HEADER,
-        survey::AngleUnit::Gons => GONS_TABLE_HEADER,
-    });
+    let mut csv = String::from(header_for_angle_unit(angle_unit));
     let (clean_pts, clean_bulges) = drafting::dedup_polyline_points(points, bulges, closed);
     if clean_pts.len() < 2 {
         return csv;
@@ -1022,8 +1912,7 @@ fn table_from_polyline_with_unit(
                 let ns = if dy < 0.0 { "S" } else { "N" };
                 let ew = if dx < 0.0 { "W" } else { "E" };
                 csv.push_str(&format!(
-                    "{chord:.12},{ns},{degrees}° {minutes:02}' {seconds:05.2}\",{ew},{kind},{radius},{side}
-"
+                    "{chord:.12},{ns},{degrees}° {minutes:02}' {seconds:05.2}\",{ew},{kind},{radius},{side}\n"
                 ));
             }
             survey::AngleUnit::Gons => {
@@ -1032,8 +1921,17 @@ fn table_from_polyline_with_unit(
                 let whole = ten_thousandths / 10_000;
                 let frac = ten_thousandths % 10_000;
                 csv.push_str(&format!(
-                    "{chord:.12},{whole}.{frac:04},{kind},{radius},{side}
-"
+                    "{chord:.12},{whole}.{frac:04},{kind},{radius},{side}\n"
+                ));
+            }
+            survey::AngleUnit::AzimuthDeg => {
+                let deg_f = survey::azimuth_deg_from_delta(dx, dy);
+                let hundredths = (deg_f * 360_000.0).round() as u64 % (360 * 360_000);
+                let degrees = hundredths / 360_000;
+                let minutes = (hundredths % 360_000) / 6_000;
+                let seconds = (hundredths % 6_000) as f64 / 100.0;
+                csv.push_str(&format!(
+                    "{chord:.12},{degrees}° {minutes:02}' {seconds:05.2}\",{kind},{radius},{side}\n"
                 ));
             }
         }
@@ -1071,6 +1969,13 @@ fn starter_dialog_row_for_unit(unit: survey::AngleUnit) -> Vec<String> {
         survey::AngleUnit::Gons => vec![
             String::new(),
             "0.0000".to_string(),
+            "Line".to_string(),
+            String::new(),
+            "R".to_string(),
+        ],
+        survey::AngleUnit::AzimuthDeg => vec![
+            String::new(),
+            "0° 00' 00\"".to_string(),
             "Line".to_string(),
             String::new(),
             "R".to_string(),
@@ -1147,6 +2052,19 @@ fn normalize_lr_cell(raw: &str) -> String {
     }
 }
 
+fn format_azimuth_deg_cell(deg: f64) -> String {
+    let wrapped = deg.rem_euclid(360.0);
+    let hundredths = (wrapped * 360_000.0).round() as u64 % (360 * 360_000);
+    let d = hundredths / 360_000;
+    let m = (hundredths % 360_000) / 6_000;
+    let s_h = hundredths % 6_000;
+    if s_h % 100 == 0 {
+        format!("{d}° {m:02}' {:02}\"", s_h / 100)
+    } else {
+        format!("{d}° {m:02}' {:05.2}\"", s_h as f64 / 100.0)
+    }
+}
+
 fn convert_dialog_rows(
     rows: &[Vec<String>],
     from: survey::AngleUnit,
@@ -1159,8 +2077,9 @@ fn convert_dialog_rows(
         .iter()
         .map(|raw| {
             let cell = |i: usize| raw.get(i).map(|s| s.trim()).unwrap_or("");
-            match (from, to) {
-                (survey::AngleUnit::DmsBearings, survey::AngleUnit::Gons) => {
+            // First decode source row into (distance, az_rad_opt, blank, kind, radius, lr)
+            let (distance, az_rad, blank, kind, radius, lr) = match from {
+                survey::AngleUnit::DmsBearings => {
                     let distance = cell(0);
                     let ns_raw = cell(1);
                     let deg_raw = cell(2);
@@ -1177,20 +2096,12 @@ fn convert_dialog_rows(
                         && (deg_raw.is_empty() || deg_raw == "0")
                         && (min_raw.is_empty() || min_raw == "0")
                         && (sec_raw.is_empty() || sec_raw == "0");
-                    if blank {
-                        return vec![
-                            String::new(),
-                            "0.0000".to_string(),
-                            kind,
-                            String::new(),
-                            lr,
-                        ];
-                    }
                     let deg = if deg_raw.is_empty() { "0" } else { deg_raw };
                     let min = if min_raw.is_empty() { "0" } else { min_raw };
                     let sec = if sec_raw.is_empty() { "0" } else { sec_raw };
-                    let gons_str = match survey::parse_bearing(&format!("{deg}° {min}' {sec}\"")) {
-                        Ok(b_deg) => {
+                    let az = survey::parse_bearing(&format!("{deg}° {min}' {sec}\""))
+                        .ok()
+                        .map(|b_deg| {
                             let rad = b_deg.to_radians();
                             let ns_sign = if ns_raw.eq_ignore_ascii_case("S") {
                                 -1.0
@@ -1204,17 +2115,13 @@ fn convert_dialog_rows(
                             } else {
                                 1.0
                             };
-                            let gons = survey::azimuth_gons_from_delta(
-                                ew_sign * rad.sin(),
-                                ns_sign * rad.cos(),
-                            );
-                            format_gons_cell(gons)
-                        }
-                        Err(_) => "0.0000".to_string(),
-                    };
-                    vec![distance.to_string(), gons_str, kind, radius.to_string(), lr]
+                            (ew_sign * rad.sin())
+                                .atan2(ns_sign * rad.cos())
+                                .rem_euclid(std::f64::consts::TAU)
+                        });
+                    (distance, az, blank, kind, radius, lr)
                 }
-                (survey::AngleUnit::Gons, survey::AngleUnit::DmsBearings) => {
+                survey::AngleUnit::Gons => {
                     let distance = cell(0);
                     let gons_raw = cell(1);
                     let kind = normalize_kind_cell(cell(2));
@@ -1223,6 +2130,30 @@ fn convert_dialog_rows(
                     let blank = distance.is_empty()
                         && radius.is_empty()
                         && (gons_raw.is_empty() || gons_raw == "0" || gons_raw == "0.0000");
+                    let az = survey::parse_gon(gons_raw)
+                        .ok()
+                        .map(|g| g * (std::f64::consts::TAU / 400.0));
+                    (distance, az, blank, kind, radius, lr)
+                }
+                survey::AngleUnit::AzimuthDeg => {
+                    let distance = cell(0);
+                    let deg_raw = cell(1);
+                    let kind = normalize_kind_cell(cell(2));
+                    let radius = cell(3);
+                    let lr = normalize_lr_cell(cell(4));
+                    let blank = distance.is_empty()
+                        && radius.is_empty()
+                        && (deg_raw.is_empty()
+                            || deg_raw == "0"
+                            || deg_raw == "0° 00' 00\""
+                            || deg_raw == "0.0");
+                    let az = survey::parse_azimuth_deg(deg_raw).ok().map(f64::to_radians);
+                    (distance, az, blank, kind, radius, lr)
+                }
+            };
+
+            match to {
+                survey::AngleUnit::DmsBearings => {
                     if blank {
                         return vec![
                             String::new(),
@@ -1236,12 +2167,9 @@ fn convert_dialog_rows(
                             lr,
                         ];
                     }
-                    let (ns, deg, min, sec, ew) = match survey::parse_gon(gons_raw) {
-                        Ok(gons) => {
-                            let rad = gons * (std::f64::consts::TAU / 400.0);
-                            delta_to_dms_fields(rad.sin(), rad.cos())
-                        }
-                        Err(_) => (
+                    let (ns, deg, min, sec, ew) = match az_rad {
+                        Some(rad) => delta_to_dms_fields(rad.sin(), rad.cos()),
+                        None => (
                             "N",
                             "0".to_string(),
                             "0".to_string(),
@@ -1261,7 +2189,38 @@ fn convert_dialog_rows(
                         lr,
                     ]
                 }
-                _ => raw.clone(),
+                survey::AngleUnit::Gons => {
+                    if blank {
+                        return vec![
+                            String::new(),
+                            "0.0000".to_string(),
+                            kind,
+                            String::new(),
+                            lr,
+                        ];
+                    }
+                    let gons_str = match az_rad {
+                        Some(rad) => format_gons_cell(rad * (400.0 / std::f64::consts::TAU)),
+                        None => "0.0000".to_string(),
+                    };
+                    vec![distance.to_string(), gons_str, kind, radius.to_string(), lr]
+                }
+                survey::AngleUnit::AzimuthDeg => {
+                    if blank {
+                        return vec![
+                            String::new(),
+                            "0° 00' 00\"".to_string(),
+                            kind,
+                            String::new(),
+                            lr,
+                        ];
+                    }
+                    let deg_str = match az_rad {
+                        Some(rad) => format_azimuth_deg_cell(rad.to_degrees()),
+                        None => "0° 00' 00\"".to_string(),
+                    };
+                    vec![distance.to_string(), deg_str, kind, radius.to_string(), lr]
+                }
             }
         })
         .collect();
@@ -1280,11 +2239,7 @@ fn csv_to_dialog_rows(csv_text: &str) -> (Vec<Vec<String>>, bool) {
 
 fn csv_to_dialog_rows_with_unit(csv_text: &str) -> (survey::AngleUnit, Vec<Vec<String>>, bool) {
     let trimmed = csv_text.trim_start_matches('\u{feff}');
-    let unit = if survey::csv_uses_gons(trimmed) {
-        survey::AngleUnit::Gons
-    } else {
-        survey::AngleUnit::DmsBearings
-    };
+    let unit = survey::csv_angle_unit(trimmed);
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .flexible(true)
@@ -1326,6 +2281,33 @@ fn csv_to_dialog_rows_with_unit(csv_text: &str) -> (survey::AngleUnit, Vec<Vec<S
                 let radius = field(3).to_string();
                 let lr = normalize_lr_cell(field(4));
                 rows.push(vec![distance, gons_str, kind, radius, lr]);
+            }
+            survey::AngleUnit::AzimuthDeg => {
+                let kind_upper = field(2).to_uppercase();
+                let alt_close = field(4).to_uppercase();
+                if kind_upper == "CLOSE"
+                    || kind_upper == "CERRAR"
+                    || alt_close == "CLOSE"
+                    || alt_close == "CERRAR"
+                {
+                    close_polygon = true;
+                    continue;
+                }
+                let distance = field(0).to_string();
+                let deg_str = match survey::parse_azimuth_deg(field(1)) {
+                    Ok(d) => format_azimuth_deg_cell(d),
+                    Err(_) => {
+                        if field(1).is_empty() {
+                            "0° 00' 00\"".to_string()
+                        } else {
+                            field(1).to_string()
+                        }
+                    }
+                };
+                let kind = normalize_kind_cell(field(2));
+                let radius = field(3).to_string();
+                let lr = normalize_lr_cell(field(4));
+                rows.push(vec![distance, deg_str, kind, radius, lr]);
             }
             survey::AngleUnit::DmsBearings => {
                 let kind_upper = field(4).to_uppercase();
@@ -1376,10 +2358,7 @@ fn dialog_rows_to_boundary_with_unit(
     close_polygon: bool,
     angle_unit: survey::AngleUnit,
 ) -> Result<(String, survey::Boundary), String> {
-    let mut csv = String::from(match angle_unit {
-        survey::AngleUnit::DmsBearings => TABLE_HEADER,
-        survey::AngleUnit::Gons => GONS_TABLE_HEADER,
-    });
+    let mut csv = String::from(header_for_angle_unit(angle_unit));
     let mut segment_count = 0usize;
 
     for (index, raw_row) in rows.iter().enumerate() {
@@ -1431,6 +2410,62 @@ fn dialog_rows_to_boundary_with_unit(
                 };
                 let radius = if kind == "Arc" { radius_raw } else { "" };
                 let line = [distance, gons_formatted.as_str(), kind, radius, lr]
+                    .into_iter()
+                    .map(csv_escape_field)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                csv.push_str(&line);
+                csv.push('\n');
+                segment_count += 1;
+            }
+            survey::AngleUnit::AzimuthDeg => {
+                let distance = cell(0);
+                let deg_raw = cell(1);
+                let kind_raw = cell(2);
+                let radius_raw = cell(3);
+                let lr_raw = cell(4);
+
+                let all_default_or_blank = distance.is_empty()
+                    && radius_raw.is_empty()
+                    && (deg_raw.is_empty()
+                        || deg_raw == "0"
+                        || deg_raw == "0° 00' 00\""
+                        || deg_raw == "0.0");
+                if all_default_or_blank {
+                    continue;
+                }
+                let dist_num: f64 = distance
+                    .parse()
+                    .map_err(|_| format!("Row {row_num}: Distance must be a positive number."))?;
+                if !dist_num.is_finite() || dist_num <= 0.0 {
+                    return Err(format!(
+                        "Row {row_num}: Distance must be greater than zero."
+                    ));
+                }
+                let deg_text = if deg_raw.is_empty() { "0" } else { deg_raw };
+                let deg = survey::parse_azimuth_deg(deg_text)
+                    .map_err(|msg| format!("Row {row_num}: {msg}"))?;
+                let deg_formatted = format_azimuth_deg_cell(deg);
+                let kind = match kind_raw.to_uppercase().as_str() {
+                    "" | "LINE" | "LINEA" | "LÍNEA" => "Line",
+                    "ARC" | "ARCO" => "Arc",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: Type must be Line or Arc (found '{other}')."
+                        ))
+                    }
+                };
+                let lr = match lr_raw.to_uppercase().as_str() {
+                    "" | "R" | "D" => "R",
+                    "L" | "I" => "L",
+                    other => {
+                        return Err(format!(
+                            "Row {row_num}: L/R must be R or L (found '{other}')."
+                        ))
+                    }
+                };
+                let radius = if kind == "Arc" { radius_raw } else { "" };
+                let line = [distance, deg_formatted.as_str(), kind, radius, lr]
                     .into_iter()
                     .map(csv_escape_field)
                     .collect::<Vec<_>>()
@@ -1528,12 +2563,65 @@ fn dialog_rows_to_boundary_with_unit(
     if close_polygon {
         match angle_unit {
             survey::AngleUnit::DmsBearings => csv.push_str(",,,,Close,,\n"),
-            survey::AngleUnit::Gons => csv.push_str(",,Close,,\n"),
+            survey::AngleUnit::Gons | survey::AngleUnit::AzimuthDeg => csv.push_str(",,Close,,\n"),
         }
     }
 
     let boundary = survey::from_csv(&csv)?;
     Ok((csv, boundary))
+}
+
+fn live_table_preview_and_summary(
+    rows: &[Vec<String>],
+    close_polygon: bool,
+    angle_unit: survey::AngleUnit,
+) -> (Vec<ocs_plugin_api::dialog::SketchItem>, String) {
+    match dialog_rows_to_boundary_with_unit(rows, close_polygon, angle_unit) {
+        Ok((_csv, boundary)) => {
+            let report = survey::closure_report_from_boundary(&boundary);
+            let items = drafting::build_dialog_sketch_preview(
+                Some(&boundary),
+                None,
+                [0.0, 0.0],
+                TABLE_PREVIEW_W,
+                TABLE_PREVIEW_H,
+            );
+            let summary = if report.closed {
+                let area = report.area.unwrap_or(0.0);
+                format!(
+                    "Segments: {} | Perimeter: {:.2} m | Area: {} m² ({} ha) | Status: Closed",
+                    report.segment_count,
+                    report.perimeter,
+                    survey::format_grouped_number(area, 2, true),
+                    survey::format_grouped_number(
+                        survey::AreaUnit::Hectares.convert_from_m2(area),
+                        4,
+                        true
+                    ),
+                )
+            } else {
+                format!(
+                    "Segments: {} | Length: {:.2} m | Closure Gap: {:.3} m ({})",
+                    report.segment_count,
+                    report.perimeter,
+                    report.closure_gap,
+                    report.precision_text(),
+                )
+            };
+            (items, summary)
+        }
+        Err(_) => (
+            drafting::build_dialog_sketch_preview(
+                None,
+                None,
+                [0.0, 0.0],
+                TABLE_PREVIEW_W,
+                TABLE_PREVIEW_H,
+            ),
+            "Enter segment distances & angles to see live area, perimeter, and closure preview."
+                .to_string(),
+        ),
+    }
 }
 
 fn extract_dialog_table_and_close(
@@ -1557,6 +2645,7 @@ fn build_table_dialog(
     rows: &[Vec<String>],
     close_polygon: bool,
     angle_unit: survey::AngleUnit,
+    refresh_option: Option<bool>,
     error: Option<&str>,
 ) -> DialogDef {
     let mut dialog = DialogDef::new(title)
@@ -1603,7 +2692,7 @@ fn build_table_dialog(
                 },
             ],
             vec![3, 2, 2, 2, 2, 2, 2, 3, 2],
-            "Bearings: DMS 0°–90° from true North (+Y) toward E/W (O = W). Type: Line or Arc (enter Radius and R/L; right-click any cell to fill its column).",
+            "Bearings: DMS 0°–90° from North (+Y) toward E/W (O = W). Right-click any cell to fill its column.",
         ),
         survey::AngleUnit::Gons => (
             vec![
@@ -1625,9 +2714,33 @@ fn build_table_dialog(
                 },
             ],
             vec![3, 4, 2, 3, 2],
-            "Angles: GONS 0.0000–400.0000 clockwise from true North (+Y; 100.0000 = E, 200.0000 = S, 300.0000 = W). Type: Line or Arc (enter Radius and R/L; right-click any cell to fill its column).",
+            "Angles: GONS 0.0000–400.0000 clockwise from North (+Y; 100 = E, 200 = S, 300 = W). Right-click any cell to fill its column.",
+        ),
+        survey::AngleUnit::AzimuthDeg => (
+            vec![
+                "Distance".to_string(),
+                "Azimuth (0°-360°)".to_string(),
+                "Type".to_string(),
+                "Radius".to_string(),
+                "L/R".to_string(),
+            ],
+            vec![
+                TableColumnKind::Text,
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["Line".to_string(), "Arc".to_string()],
+                },
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["R".to_string(), "L".to_string()],
+                },
+            ],
+            vec![3, 4, 2, 3, 2],
+            "Angles: Azimuth 0°–360° clockwise from North (+Y; 90° = E, 180° = S, 270° = W). Accepts DMS or decimal degrees.",
         ),
     };
+    let (preview_items, summary_text) =
+        live_table_preview_and_summary(rows, close_polygon, angle_unit);
     dialog = dialog
         .with_row(DialogRow::single(DialogControl::Choice {
             id: DIALOG_ANGLE_UNIT_ID.to_string(),
@@ -1645,18 +2758,46 @@ fn build_table_dialog(
             columns,
         }))
         .column_widths(DIALOG_TABLE_ID, col_widths)
-        .with_row(DialogRow::single(DialogControl::Checkbox {
-            id: DIALOG_CLOSE_ID.to_string(),
-            label: "Add a final segment to close the polygon".to_string(),
-            default: close_polygon,
-        }))
-        .with_row(DialogRow::single(DialogControl::InfoText {
-            text: help_text.to_string(),
+        .with_row(DialogRow::new(vec![
+            DialogControl::Checkbox {
+                id: DIALOG_CLOSE_ID.to_string(),
+                label: "Add a final segment to close the polygon".to_string(),
+                default: close_polygon,
+            },
+            DialogControl::Button {
+                id: DIALOG_BOWDITCH_ID.to_string(),
+                label: "Adjust Closure (Bowditch)".to_string(),
+                action: None,
+                align_h: None,
+                width: None,
+            },
+        ]))
+        .with_row(DialogRow::single(DialogControl::Label {
+            id: DIALOG_SUMMARY_ID.to_string(),
+            text: summary_text,
             align_h: None,
+        }))
+        .with_row(DialogRow::single(DialogControl::Sketch {
+            id: DIALOG_PREVIEW_ID.to_string(),
+            width: TABLE_PREVIEW_W,
+            height: TABLE_PREVIEW_H,
+            items: preview_items,
         }));
+    if let Some(refresh_default) = refresh_option {
+        dialog = dialog.with_row(DialogRow::single(DialogControl::Checkbox {
+            id: DIALOG_REFRESH_ID.to_string(),
+            label: "Refresh linked tags, area, stations & table".to_string(),
+            default: refresh_default,
+        }));
+    }
+    dialog = dialog.with_row(DialogRow::single(DialogControl::InfoText {
+        text: help_text.to_string(),
+        align_h: None,
+    }));
     dialog
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_table_dialog_action(
     event: DialogEvent,
     rows: &mut Vec<Vec<String>>,
@@ -1664,6 +2805,45 @@ fn handle_table_dialog_action(
     angle_unit: &mut survey::AngleUnit,
     shared_unit: &Arc<Mutex<survey::AngleUnit>>,
     title: &str,
+    refresh_option: Option<&mut bool>,
+    error: Option<&str>,
+) -> DialogActionResponse {
+    if let Some(refresh_slot) = refresh_option {
+        if let Some(DialogValue::Bool(val)) = event.current_values.get(DIALOG_REFRESH_ID) {
+            *refresh_slot = *val;
+        }
+        return handle_table_dialog_action_inner(
+            event,
+            rows,
+            close_polygon,
+            angle_unit,
+            shared_unit,
+            title,
+            Some(*refresh_slot),
+            error,
+        );
+    }
+    handle_table_dialog_action_inner(
+        event,
+        rows,
+        close_polygon,
+        angle_unit,
+        shared_unit,
+        title,
+        None,
+        error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_table_dialog_action_inner(
+    event: DialogEvent,
+    rows: &mut Vec<Vec<String>>,
+    close_polygon: &mut bool,
+    angle_unit: &mut survey::AngleUnit,
+    shared_unit: &Arc<Mutex<survey::AngleUnit>>,
+    title: &str,
+    refresh_option: Option<bool>,
     error: Option<&str>,
 ) -> DialogActionResponse {
     if event.control_id == DIALOG_TABLE_ID && event.action == "add_row" {
@@ -1676,8 +2856,59 @@ fn handle_table_dialog_action(
             }
         }
         *rows = live_rows.clone();
+        let (items, summary) =
+            live_table_preview_and_summary(&live_rows, *close_polygon, *angle_unit);
         let mut updates = HashMap::new();
         updates.insert(DIALOG_TABLE_ID.to_string(), DialogValue::Table(live_rows));
+        updates.insert(DIALOG_PREVIEW_ID.to_string(), DialogValue::Sketch(items));
+        updates.insert(DIALOG_SUMMARY_ID.to_string(), DialogValue::Text(summary));
+        return DialogActionResponse::UpdateValues(updates);
+    }
+    if event.control_id == DIALOG_BOWDITCH_ID {
+        let (live_rows, live_close) =
+            extract_dialog_table_and_close(&event.current_values, rows, *close_polygon);
+        *close_polygon = live_close;
+        let mut updates = HashMap::new();
+        match dialog_rows_to_boundary_with_unit(&live_rows, live_close, *angle_unit)
+            .and_then(|(csv, _)| survey::bowditch_adjust_csv(&csv))
+        {
+            Ok((adj_csv, _adj_boundary, before)) => {
+                let (_u, adj_rows, _cl) = csv_to_dialog_rows_with_unit(&adj_csv);
+                *rows = adj_rows.clone();
+                *close_polygon = false;
+                let (items, summary) =
+                    live_table_preview_and_summary(&adj_rows, false, *angle_unit);
+                updates.insert(DIALOG_TABLE_ID.to_string(), DialogValue::Table(adj_rows));
+                updates.insert(DIALOG_CLOSE_ID.to_string(), DialogValue::Bool(false));
+                updates.insert(DIALOG_PREVIEW_ID.to_string(), DialogValue::Sketch(items));
+                updates.insert(
+                    DIALOG_SUMMARY_ID.to_string(),
+                    DialogValue::Text(format!(
+                        "Bowditch adjusted (was gap {:.4} m, {}) — {summary}",
+                        before.closure_gap,
+                        before.precision_text()
+                    )),
+                );
+            }
+            Err(msg) => {
+                updates.insert(
+                    DIALOG_SUMMARY_ID.to_string(),
+                    DialogValue::Text(format!("Bowditch: {msg}")),
+                );
+            }
+        }
+        return DialogActionResponse::UpdateValues(updates);
+    }
+    if event.control_id == DIALOG_TABLE_ID || event.control_id == DIALOG_CLOSE_ID {
+        let (live_rows, live_close) =
+            extract_dialog_table_and_close(&event.current_values, rows, *close_polygon);
+        *rows = live_rows.clone();
+        *close_polygon = live_close;
+        let (items, summary) =
+            live_table_preview_and_summary(&live_rows, *close_polygon, *angle_unit);
+        let mut updates = HashMap::new();
+        updates.insert(DIALOG_PREVIEW_ID.to_string(), DialogValue::Sketch(items));
+        updates.insert(DIALOG_SUMMARY_ID.to_string(), DialogValue::Text(summary));
         return DialogActionResponse::UpdateValues(updates);
     }
     if event.control_id != DIALOG_ANGLE_UNIT_ID {
@@ -1698,6 +2929,7 @@ fn handle_table_dialog_action(
         rows,
         *close_polygon,
         *angle_unit,
+        refresh_option,
         error,
     )))
 }
@@ -1805,6 +3037,7 @@ impl InteractiveCommand for PlaceBoundary {
                 rows,
                 *close_polygon,
                 *angle_unit,
+                None,
                 error.as_deref(),
             )),
             PlacementState::Ready { .. } | PlacementState::Canceled => None,
@@ -1828,6 +3061,7 @@ impl InteractiveCommand for PlaceBoundary {
             angle_unit,
             &self.shared_unit,
             "New Property Line",
+            None,
             error.as_deref(),
         )
     }
@@ -1911,6 +3145,8 @@ struct EditBoundary {
     rows: Vec<Vec<String>>,
     close_polygon: bool,
     angle_unit: survey::AngleUnit,
+    refresh_annotations: bool,
+    show_refresh_option: bool,
     error: Option<String>,
     active: bool,
     pending_edit: Arc<Mutex<Option<PendingEdit>>>,
@@ -1929,6 +3165,7 @@ impl InteractiveCommand for EditBoundary {
                 &self.rows,
                 self.close_polygon,
                 self.angle_unit,
+                self.show_refresh_option.then_some(self.refresh_annotations),
                 self.error.as_deref(),
             ))
         } else {
@@ -1940,6 +3177,9 @@ impl InteractiveCommand for EditBoundary {
         if !self.active {
             return DialogActionResponse::None;
         }
+        let refresh_ref = self
+            .show_refresh_option
+            .then_some(&mut self.refresh_annotations);
         handle_table_dialog_action(
             event,
             &mut self.rows,
@@ -1947,6 +3187,7 @@ impl InteractiveCommand for EditBoundary {
             &mut self.angle_unit,
             &self.shared_unit,
             "Edit Property Line",
+            refresh_ref,
             self.error.as_deref(),
         )
     }
@@ -1962,6 +3203,9 @@ impl InteractiveCommand for EditBoundary {
                 set_shared_angle_unit(&self.shared_unit, next_unit);
                 let (raw_rows, close_polygon) =
                     extract_dialog_table_and_close(&values, &self.rows, self.close_polygon);
+                if let Some(DialogValue::Bool(refresh)) = values.get(DIALOG_REFRESH_ID) {
+                    self.refresh_annotations = *refresh;
+                }
                 self.rows = convert_dialog_rows(&raw_rows, self.angle_unit, next_unit);
                 self.angle_unit = next_unit;
                 self.close_polygon = close_polygon;
@@ -1979,6 +3223,8 @@ impl InteractiveCommand for EditBoundary {
                                 origin: self.origin,
                                 boundary,
                                 table_csv,
+                                refresh_annotations: self.show_refresh_option
+                                    && self.refresh_annotations,
                             });
                         }
                         CommandStep::Dispatch("PL_APPLY_EDIT".to_string())
@@ -2098,10 +3344,7 @@ impl InteractiveCommand for ChooseCreationModeCommand {
                     };
                     match idx {
                         0 => {
-                            let header = match unit {
-                                survey::AngleUnit::DmsBearings => TABLE_HEADER,
-                                survey::AngleUnit::Gons => GONS_TABLE_HEADER,
-                            };
+                            let header = header_for_angle_unit(unit);
                             self.state = CreationModeState::Table(new_place_boundary(
                                 header,
                                 self.layer.clone(),
@@ -2602,6 +3845,8 @@ enum ScheduleTableStage {
 struct ScheduleTableCommand {
     handle: Handle,
     segments: Vec<drafting::SegmentGeometry>,
+    closed_area: Option<f64>,
+    total_perimeter: f64,
     error: Option<String>,
     stage: ScheduleTableStage,
     title: String,
@@ -2609,10 +3854,31 @@ struct ScheduleTableCommand {
     decimals: usize,
     compact_bearing: bool,
     label_stations: bool,
+    replace_existing: bool,
+    include_summary_row: bool,
+    include_coordinates: bool,
+    include_curve_column: bool,
     angle_unit: survey::AngleUnit,
     cached_layout: Option<(Vec<f64>, Vec<f64>)>,
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
     shared_unit: Arc<Mutex<survey::AngleUnit>>,
+}
+
+impl ScheduleTableCommand {
+    fn table_options(&self) -> drafting::TableBuildOptions<'_> {
+        drafting::TableBuildOptions {
+            title: &self.title,
+            text_height: self.text_height,
+            decimals: self.decimals,
+            compact_bearing: self.compact_bearing,
+            angle_unit: self.angle_unit,
+            include_summary_row: self.include_summary_row,
+            include_coordinates: self.include_coordinates,
+            include_curve_column: self.include_curve_column,
+            closed_area: self.closed_area,
+            total_perimeter: self.total_perimeter,
+        }
+    }
 }
 
 impl InteractiveCommand for ScheduleTableCommand {
@@ -2635,7 +3901,7 @@ impl InteractiveCommand for ScheduleTableCommand {
             return None;
         }
         let mut dialog = DialogDef::new("Bearings and Distances Table")
-            .width(480.0)
+            .width(500.0)
             .submit_label("Place Table")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -2684,6 +3950,26 @@ impl InteractiveCommand for ScheduleTableCommand {
                 id: "stations".to_string(),
                 label: "Label corner stations (1, 2, 3...) on drawing".to_string(),
                 default: self.label_stations,
+            })
+            .with_control(DialogControl::Checkbox {
+                id: "summary".to_string(),
+                label: "Include bottom summary row (Perimeter & Area)".to_string(),
+                default: self.include_summary_row,
+            })
+            .with_control(DialogControl::Checkbox {
+                id: "coords".to_string(),
+                label: "Include vertex coordinates (Norte / Este columns)".to_string(),
+                default: self.include_coordinates,
+            })
+            .with_control(DialogControl::Checkbox {
+                id: "curves".to_string(),
+                label: "Include curve data column (R, Δ, Chord)".to_string(),
+                default: self.include_curve_column,
+            })
+            .with_control(DialogControl::Checkbox {
+                id: "replace_table".to_string(),
+                label: "Replace existing data table on this boundary".to_string(),
+                default: self.replace_existing,
             });
         Some(dialog)
     }
@@ -2711,6 +3997,16 @@ impl InteractiveCommand for ScheduleTableCommand {
                     matches!(values.get("compact"), Some(DialogValue::Bool(true)) | None);
                 self.label_stations =
                     matches!(values.get("stations"), Some(DialogValue::Bool(true)) | None);
+                self.include_summary_row =
+                    matches!(values.get("summary"), Some(DialogValue::Bool(true)) | None);
+                self.include_coordinates =
+                    matches!(values.get("coords"), Some(DialogValue::Bool(true)));
+                self.include_curve_column =
+                    matches!(values.get("curves"), Some(DialogValue::Bool(true)));
+                self.replace_existing = matches!(
+                    values.get("replace_table"),
+                    Some(DialogValue::Bool(true)) | None
+                );
                 self.angle_unit = extract_angle_unit(&values, self.angle_unit);
                 set_shared_angle_unit(&self.shared_unit, self.angle_unit);
 
@@ -2722,13 +4018,9 @@ impl InteractiveCommand for ScheduleTableCommand {
                     }
                 };
                 self.text_height = height;
-                self.cached_layout = Some(drafting::table_layout_metrics(
+                self.cached_layout = Some(drafting::table_layout_metrics_with_options(
                     &self.segments,
-                    &self.title,
-                    self.text_height,
-                    self.decimals,
-                    self.compact_bearing,
-                    self.angle_unit,
+                    &self.table_options(),
                 ));
                 self.error = None;
                 self.stage = ScheduleTableStage::PlacePoint;
@@ -2741,16 +4033,14 @@ impl InteractiveCommand for ScheduleTableCommand {
         if self.stage != ScheduleTableStage::PlacePoint || !point.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        let (col_widths, row_heights) = self.cached_layout.get_or_insert_with(|| {
-            drafting::table_layout_metrics(
+        if self.cached_layout.is_none() {
+            let opts = self.table_options();
+            self.cached_layout = Some(drafting::table_layout_metrics_with_options(
                 &self.segments,
-                &self.title,
-                self.text_height,
-                self.decimals,
-                self.compact_bearing,
-                self.angle_unit,
-            )
-        });
+                &opts,
+            ));
+        }
+        let (col_widths, row_heights) = self.cached_layout.as_ref().unwrap();
         drafting::table_preview_wires(point, col_widths, row_heights)
     }
 
@@ -2768,6 +4058,10 @@ impl InteractiveCommand for ScheduleTableCommand {
                 decimals: self.decimals,
                 compact_bearing: self.compact_bearing,
                 label_stations: self.label_stations,
+                replace_existing: self.replace_existing,
+                include_summary_row: self.include_summary_row,
+                include_coordinates: self.include_coordinates,
+                include_curve_column: self.include_curve_column,
                 angle_unit: self.angle_unit,
             });
         }
@@ -2789,6 +4083,10 @@ struct AreaOptionsCommand {
     centroid: [f64; 3],
     prefix: String,
     unit: String,
+    primary_unit: survey::AreaUnit,
+    secondary_unit: Option<survey::AreaUnit>,
+    use_grouping: bool,
+    two_lines: bool,
     text_height: f64,
     decimals: usize,
     auto_center: bool,
@@ -2799,8 +4097,58 @@ struct AreaOptionsCommand {
 }
 
 impl AreaOptionsCommand {
+    fn saved_config(&self) -> tools::SavedAreaConfig {
+        tools::SavedAreaConfig {
+            text_height: self.text_height,
+            decimals: self.decimals,
+            prefix: self.prefix.clone(),
+            primary_unit: self.primary_unit,
+            custom_symbol: self.unit.clone(),
+            secondary_unit: self.secondary_unit,
+            use_grouping: self.use_grouping,
+            two_lines: self.two_lines,
+        }
+    }
+
     fn formatted_text(&self) -> String {
-        drafting::format_parcel_area(self.area_m2, self.decimals, &self.prefix, &self.unit)
+        self.saved_config().format_area(self.area_m2)
+    }
+
+    fn preview_line(&self) -> String {
+        let single_line = self.formatted_text().replace("\\P", " / ");
+        format!("Label preview: {single_line}")
+    }
+
+    fn sync_from_values(&mut self, values: &HashMap<String, DialogValue>) {
+        if let Some(DialogValue::Number(v)) = values.get("decimals") {
+            if v.is_finite() && *v >= 0.0 {
+                self.decimals = (*v as usize).min(6);
+            }
+        }
+        if let Some(DialogValue::Text(p)) = values.get("prefix") {
+            self.prefix = p.trim().to_string();
+        }
+        if let Some(DialogValue::Text(u)) = values.get("unit") {
+            self.unit = u.trim().to_string();
+        }
+        if let Some(DialogValue::Choice { index, .. }) = values.get("primary_unit") {
+            self.primary_unit = survey::AreaUnit::from_choice_index(*index);
+        }
+        if let Some(DialogValue::Choice { index, .. }) = values.get("secondary_unit") {
+            self.secondary_unit = survey::AreaUnit::from_secondary_index(*index);
+        }
+        if let Some(DialogValue::Bool(g)) = values.get("grouping") {
+            self.use_grouping = *g;
+        }
+        if let Some(DialogValue::Bool(tl)) = values.get("two_lines") {
+            self.two_lines = *tl;
+        }
+        if let Some(DialogValue::Bool(c)) = values.get("center") {
+            self.auto_center = *c;
+        }
+        if let Some(DialogValue::Bool(r)) = values.get("replace") {
+            self.replace_existing = *r;
+        }
     }
 
     fn queue_apply(&self, insertion: [f64; 3]) {
@@ -2816,6 +4164,7 @@ impl AreaOptionsCommand {
                 text,
                 text_height: self.text_height,
                 replace_existing: self.replace_existing,
+                saved_cfg: self.saved_config(),
             });
         }
     }
@@ -2824,7 +4173,7 @@ impl AreaOptionsCommand {
 impl InteractiveCommand for AreaOptionsCommand {
     fn prompt(&self) -> String {
         match self.stage {
-            AreaStage::Dialog => "Configure parcel area label (m²) and click Continue:".to_string(),
+            AreaStage::Dialog => "Configure parcel area label and click Place Label:".to_string(),
             AreaStage::PlacePoint => {
                 "Click location in drawing to place the parcel area label:".to_string()
             }
@@ -2837,7 +4186,7 @@ impl InteractiveCommand for AreaOptionsCommand {
             return None;
         }
         let mut dialog = DialogDef::new("Property Line Area Label (m²)")
-            .width(480.0)
+            .width(520.0)
             .submit_label("Place Label")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -2850,12 +4199,41 @@ impl InteractiveCommand for AreaOptionsCommand {
         dialog = dialog
             .with_control(DialogControl::StyledText {
                 text: format!(
-                    "Calculated parcel area: {}",
-                    drafting::format_parcel_area(self.area_m2, 2, "", "m²")
+                    "Calculated parcel area: {} m²  ({} ha  |  {} tareas)",
+                    survey::format_grouped_number(self.area_m2, 2, true),
+                    survey::format_grouped_number(
+                        survey::AreaUnit::Hectares.convert_from_m2(self.area_m2),
+                        4,
+                        true
+                    ),
+                    survey::format_grouped_number(
+                        survey::AreaUnit::Tareas.convert_from_m2(self.area_m2),
+                        4,
+                        true
+                    ),
                 ),
                 style: TextStyle::Strong,
                 align_h: None,
             })
+            .with_control(DialogControl::Label {
+                id: "area_preview".to_string(),
+                text: self.preview_line(),
+                align_h: None,
+            })
+            .with_row(DialogRow::new(vec![
+                DialogControl::Choice {
+                    id: "primary_unit".to_string(),
+                    label: "Primary unit".to_string(),
+                    options: survey::AreaUnit::primary_dialog_options(),
+                    default_index: self.primary_unit.choice_index(),
+                },
+                DialogControl::Choice {
+                    id: "secondary_unit".to_string(),
+                    label: "Secondary unit".to_string(),
+                    options: survey::AreaUnit::secondary_dialog_options(),
+                    default_index: survey::AreaUnit::to_secondary_index(self.secondary_unit),
+                },
+            ]))
             .with_row(DialogRow::new(vec![
                 DialogControl::Text {
                     id: "prefix".to_string(),
@@ -2864,7 +4242,7 @@ impl InteractiveCommand for AreaOptionsCommand {
                 },
                 DialogControl::Text {
                     id: "unit".to_string(),
-                    label: "Area unit".to_string(),
+                    label: "Custom symbol (optional)".to_string(),
                     default: self.unit.clone(),
                 },
             ]))
@@ -2886,9 +4264,21 @@ impl InteractiveCommand for AreaOptionsCommand {
                     step: Some(1.0),
                 },
             ]))
+            .with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
+                    id: "grouping".to_string(),
+                    label: "Thousands separator (1,250.00)".to_string(),
+                    default: self.use_grouping,
+                },
+                DialogControl::Checkbox {
+                    id: "two_lines".to_string(),
+                    label: "Secondary unit on second line".to_string(),
+                    default: self.two_lines,
+                },
+            ]))
             .with_control(DialogControl::Checkbox {
                 id: "center".to_string(),
-                label: "Place automatically at parcel center".to_string(),
+                label: "Place automatically inside parcel center (supports L/U shapes)".to_string(),
                 default: self.auto_center,
             })
             .with_control(DialogControl::Checkbox {
@@ -2899,6 +4289,19 @@ impl InteractiveCommand for AreaOptionsCommand {
         Some(dialog)
     }
 
+    fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
+        if self.stage != AreaStage::Dialog {
+            return DialogActionResponse::None;
+        }
+        self.sync_from_values(&event.current_values);
+        let mut updates = HashMap::new();
+        updates.insert(
+            "area_preview".to_string(),
+            DialogValue::Text(self.preview_line()),
+        );
+        DialogActionResponse::UpdateValues(updates)
+    }
+
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
         match response {
             DialogResponse::Cancelled => {
@@ -2906,22 +4309,7 @@ impl InteractiveCommand for AreaOptionsCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
-                self.decimals = match values.get("decimals") {
-                    Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
-                        (*v as usize).min(6)
-                    }
-                    _ => self.decimals,
-                };
-                if let Some(DialogValue::Text(p)) = values.get("prefix") {
-                    self.prefix = p.trim().to_string();
-                }
-                if let Some(DialogValue::Text(u)) = values.get("unit") {
-                    self.unit = u.trim().to_string();
-                }
-                self.auto_center = matches!(values.get("center"), Some(DialogValue::Bool(true)));
-                self.replace_existing =
-                    matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
-
+                self.sync_from_values(&values);
                 let height = match values.get("height") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
                     _ => {
@@ -2984,7 +4372,7 @@ struct NorthArrowCommand {
 impl NorthArrowCommand {
     fn rotation_display_value(&self) -> f64 {
         match self.angle_unit {
-            survey::AngleUnit::DmsBearings => self.rotation_deg,
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => self.rotation_deg,
             survey::AngleUnit::Gons => {
                 let g = self.rotation_deg * (400.0 / 360.0);
                 (g * 10_000.0).round() / 10_000.0
@@ -3022,7 +4410,9 @@ impl InteractiveCommand for NorthArrowCommand {
             });
         }
         let (rot_label, rot_min, rot_max, rot_step) = match self.angle_unit {
-            survey::AngleUnit::DmsBearings => ("Rotation (degrees, CCW)", -360.0, 360.0, 5.0),
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => {
+                ("Rotation (degrees, CCW)", -360.0, 360.0, 5.0)
+            }
             survey::AngleUnit::Gons => ("Rotation (gons 0–400, CCW)", -400.0, 400.0, 5.0),
         };
         dialog = dialog
@@ -3039,6 +4429,7 @@ impl InteractiveCommand for NorthArrowCommand {
                 options: vec![
                     "Degrees (0°–360°)".to_string(),
                     "GONS (0–400 gon, 4 decimals)".to_string(),
+                    "Azimuth Degrees (0°–360°)".to_string(),
                 ],
                 default_index: self.angle_unit.choice_index(),
             })
@@ -3075,7 +4466,7 @@ impl InteractiveCommand for NorthArrowCommand {
         if let Some(DialogValue::Number(r)) = event.current_values.get("rotation") {
             if r.is_finite() {
                 self.rotation_deg = match self.angle_unit {
-                    survey::AngleUnit::DmsBearings => *r,
+                    survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => *r,
                     survey::AngleUnit::Gons => *r * (360.0 / 400.0),
                 };
             }
@@ -3105,7 +4496,7 @@ impl InteractiveCommand for NorthArrowCommand {
                 if let Some(DialogValue::Number(r)) = values.get("rotation") {
                     if r.is_finite() {
                         self.rotation_deg = match unit {
-                            survey::AngleUnit::DmsBearings => *r,
+                            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => *r,
                             survey::AngleUnit::Gons => *r * (360.0 / 400.0),
                         };
                     }
@@ -3126,7 +4517,7 @@ impl InteractiveCommand for NorthArrowCommand {
                     }
                 };
                 self.rotation_deg = match unit {
-                    survey::AngleUnit::DmsBearings => rotation_raw,
+                    survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => rotation_raw,
                     survey::AngleUnit::Gons => rotation_raw * (360.0 / 400.0),
                 };
                 self.error = None;
@@ -3283,6 +4674,8 @@ mod existing_polyline_tests {
             rows,
             close_polygon,
             angle_unit: survey::AngleUnit::DmsBearings,
+            refresh_annotations: false,
+            show_refresh_option: false,
             error: None,
             active: true,
             pending_edit: Arc::clone(&pending),
@@ -3659,6 +5052,10 @@ mod existing_polyline_tests {
             centroid: [6.75, 9.35, 0.0],
             prefix: "Área:".to_string(),
             unit: "m²".to_string(),
+            primary_unit: survey::AreaUnit::SquareMeters,
+            secondary_unit: None,
+            use_grouping: true,
+            two_lines: false,
             text_height: 0.7,
             decimals: 2,
             auto_center: false,
@@ -4079,5 +5476,288 @@ mod existing_polyline_tests {
         assert_eq!(tag_cmd.decimals, 3);
         assert!(!tag_cmd.include_tick);
         assert!(!tag_cmd.replace_existing);
+    }
+
+    #[test]
+    fn declarations_json_and_metadata_xdata_are_valid() {
+        let plugin = PropertyLinesPlugin::default();
+        let decl = plugin.declarations().expect("declarations JSON present");
+        assert!(decl.contains("\"context_menu\""));
+        assert!(decl.contains("\"xdata_properties\""));
+        assert!(decl.contains("OPENCAD_PROPERTY_LINES_META"));
+        assert!(MANIFEST.xdata_apps.contains(&XDATA_META_APP));
+
+        let csv = "Distance,N/S,Bearing,E/W,Type,Radius,L/R\n\
+                   20,N,90,E,Line,,\n\
+                   15,S,0,E,Line,,\n\
+                   20,S,90,W,Line,,\n\
+                   ,,,,Close,,\n";
+        let boundary = survey::from_csv(csv).unwrap();
+        let poly = make_property_polyline([0.0, 0.0, 0.0], &boundary, "Property Line", csv);
+        let meta = poly.common.extended_data.get_record(XDATA_META_APP);
+        assert_eq!(drafting::read_meta_value(meta, "status"), Some("Closed"));
+        assert_eq!(drafting::read_meta_value(meta, "vertices"), Some("4"));
+        assert_eq!(drafting::read_meta_value(meta, "area_m2"), Some("300.00 m²"));
+
+        // Hidden annotation config codecs round-trip cleanly and stay preserved across meta rebuilds.
+        let tag_cfg = tools::SavedTagConfig {
+            text_height: 0.65,
+            decimals: 3,
+            unit_suffix: "m | ft".to_string(),
+            include_tick: false,
+            angle_unit: survey::AngleUnit::AzimuthDeg,
+        };
+        let decoded_tag = tools::SavedTagConfig::decode(&tag_cfg.encode()).unwrap();
+        assert_eq!(decoded_tag.unit_suffix, "m | ft");
+        assert_eq!(decoded_tag.angle_unit, survey::AngleUnit::AzimuthDeg);
+
+        let area_cfg = tools::SavedAreaConfig {
+            text_height: 0.8,
+            decimals: 2,
+            prefix: "Área=".to_string(),
+            primary_unit: survey::AreaUnit::SquareMeters,
+            custom_symbol: String::new(),
+            secondary_unit: Some(survey::AreaUnit::Tareas),
+            use_grouping: true,
+            two_lines: true,
+        };
+        let decoded_area = tools::SavedAreaConfig::decode(&area_cfg.encode()).unwrap();
+        assert_eq!(decoded_area.prefix, "Área=");
+        assert_eq!(decoded_area.secondary_unit, Some(survey::AreaUnit::Tareas));
+
+        let table_cfg = tools::SavedTableConfig {
+            title: "Cuadro | Rumbos".to_string(),
+            text_height: 0.5,
+            decimals: 2,
+            compact_bearing: false,
+            label_stations: true,
+            angle_unit: survey::AngleUnit::Gons,
+            include_summary_row: true,
+            include_coordinates: true,
+            include_curve_column: true,
+        };
+        let decoded_table = tools::SavedTableConfig::decode(&table_cfg.encode()).unwrap();
+        assert_eq!(decoded_table.title, "Cuadro | Rumbos");
+        assert!(decoded_table.include_coordinates);
+        assert!(decoded_table.include_curve_column);
+    }
+
+    #[test]
+    fn live_sketch_preview_bowditch_button_and_azimuth_deg_in_table_dialog() {
+        let shared_unit = Arc::new(Mutex::new(survey::AngleUnit::DmsBearings));
+        let mut place = new_place_boundary(
+            TABLE_HEADER,
+            "Property Line".to_string(),
+            Arc::clone(&shared_unit),
+        );
+
+        // Imperfect 4-sided traverse: pressing Bowditch button inside dialog adjusts and closes it!
+        let mut vals = HashMap::new();
+        vals.insert(
+            DIALOG_TABLE_ID.to_string(),
+            DialogValue::Table(vec![
+                vec!["20.20".into(), "N".into(), "90".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into()],
+                vec!["15.10".into(), "S".into(), "0".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into()],
+                vec!["20.00".into(), "S".into(), "90".into(), "0".into(), "0".into(), "W".into(), "Line".into(), "".into(), "R".into()],
+                vec!["15.00".into(), "N".into(), "0".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into()],
+            ]),
+        );
+        vals.insert(DIALOG_CLOSE_ID.to_string(), DialogValue::Bool(false));
+
+        let resp = place.on_dialog_action(DialogEvent {
+            control_id: DIALOG_BOWDITCH_ID.to_string(),
+            action: "click".to_string(),
+            value: None,
+            current_values: vals,
+        });
+        let DialogActionResponse::UpdateValues(updates) = resp else {
+            panic!("expected UpdateValues from Bowditch button");
+        };
+        assert!(matches!(updates.get(DIALOG_PREVIEW_ID), Some(DialogValue::Sketch(items)) if !items.is_empty()));
+        let Some(DialogValue::Text(summary)) = updates.get(DIALOG_SUMMARY_ID) else {
+            panic!("expected live summary text");
+        };
+        assert!(summary.contains("Bowditch adjusted") && summary.contains("Closed"), "got: {summary}");
+
+        // Switch live to Azimuth Degrees (0-360°)
+        let Some(DialogValue::Table(adj_rows)) = updates.get(DIALOG_TABLE_ID) else {
+            panic!("expected adjusted rows");
+        };
+        let mut switch_vals = HashMap::new();
+        switch_vals.insert(DIALOG_TABLE_ID.to_string(), DialogValue::Table(adj_rows.clone()));
+        switch_vals.insert(DIALOG_CLOSE_ID.to_string(), DialogValue::Bool(false));
+        let sw = place.on_dialog_action(DialogEvent {
+            control_id: DIALOG_ANGLE_UNIT_ID.to_string(),
+            action: "change".to_string(),
+            value: Some(DialogValue::Choice {
+                index: 2,
+                text: survey::AngleUnit::dialog_options()[2].clone(),
+            }),
+            current_values: switch_vals,
+        });
+        let DialogActionResponse::ReplaceDialog(replaced) = sw else {
+            panic!("expected ReplaceDialog switching to Azimuth Degrees");
+        };
+        let DialogControl::TypedTable { headers, rows, .. } = &replaced.rows[1].controls[0] else {
+            panic!("expected TypedTable for Azimuth Degrees");
+        };
+        assert_eq!(headers[1], "Azimuth (0°-360°)");
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn enhanced_table_with_coords_curves_and_summary_row_works() {
+        let pts = [
+            [100.0, 200.0, 0.0],
+            [110.0, 200.0, 0.0],
+            [110.0, 210.0, 0.0],
+            [100.0, 210.0, 0.0],
+        ];
+        let bulges = [0.2679491924311227, 0.0, 0.0, 0.0];
+        let segments = drafting::extract_segments(&pts, &bulges, true);
+        let boundary = survey::boundary_from_points(&pts, &bulges, true);
+        let opts = drafting::TableBuildOptions {
+            title: "Cuadro Técnico",
+            text_height: 0.5,
+            decimals: 2,
+            compact_bearing: true,
+            angle_unit: survey::AngleUnit::AzimuthDeg,
+            include_summary_row: true,
+            include_coordinates: true,
+            include_curve_column: true,
+            closed_area: boundary.area,
+            total_perimeter: survey::boundary_perimeter(&boundary),
+        };
+        let table = drafting::build_bearings_table_with_options(
+            Some(Handle::new(5)),
+            &segments,
+            &opts,
+            [130.0, 210.0, 0.0],
+            "Property Line",
+            None,
+        );
+        // 6 columns: Estación, Norte (Y), Este (X), Distancia, Azimut (°), Curva (R / Δ / C)
+        assert_eq!(table.columns.len(), 6);
+        // 2 header rows + 4 data rows + 1 summary row = 7 rows
+        assert_eq!(table.rows.len(), 7);
+        assert_eq!(table.cell_text(1, 1), Some("Norte (Y)"));
+        assert_eq!(table.cell_text(1, 2), Some("Este (X)"));
+        assert_eq!(table.cell_text(1, 4), Some("Azimut (°)"));
+        assert_eq!(table.cell_text(1, 5), Some("Curva (R / Δ / C)"));
+        assert_eq!(table.cell_text(2, 1), Some("200.00"));
+        assert_eq!(table.cell_text(2, 2), Some("100.00"));
+        assert!(table.cell_text(2, 5).unwrap().contains("R=10.00"));
+        assert!(table.cell_text(6, 0).unwrap().contains("Perímetro:"));
+        assert!(table.cell_text(6, 0).unwrap().contains("Área:"));
+        assert_eq!(table.merged_ranges.len(), 2); // Title row + Summary row
+    }
+
+    #[test]
+    fn setback_reverse_and_export_commands_work_end_to_end() {
+        let pts = vec![
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 15.0, 0.0],
+            [0.0, 15.0, 0.0],
+        ];
+        let bulges = vec![0.0; 4];
+        let segs = drafting::extract_segments(&pts, &bulges, true);
+
+        // 1. Setback command: apply uniform 2m and submit -> buildable 176 m²
+        let pending_sb = Arc::new(Mutex::new(None));
+        let mut sb_cmd = tools::SetbackCommand {
+            handle: Handle::new(21),
+            points: pts.clone(),
+            bulges: bulges.clone(),
+            original_area_m2: 300.0,
+            uniform_dist: 2.0,
+            rows: tools::SetbackCommand::build_rows(&segs, survey::AngleUnit::DmsBearings, 2.0),
+            replace_existing: true,
+            label_area: true,
+            text_height: 0.5,
+            error: None,
+            active: true,
+            pending_setback: Arc::clone(&pending_sb),
+        };
+        assert!(sb_cmd.modal_dialog().is_some());
+        let mut sb_vals = HashMap::new();
+        sb_vals.insert("uniform".to_string(), DialogValue::Number(2.0));
+        sb_vals.insert("setbacks".to_string(), DialogValue::Table(sb_cmd.rows.clone()));
+        sb_vals.insert("replace".to_string(), DialogValue::Bool(true));
+        sb_vals.insert("label_area".to_string(), DialogValue::Bool(true));
+        assert!(matches!(
+            sb_cmd.on_dialog_response(DialogResponse::Submitted(sb_vals)),
+            CommandStep::Dispatch(ref s) if s == "PL_APPLY_SETBACK"
+        ));
+        let sb_res = pending_sb.lock().unwrap().take().unwrap();
+        assert!((sb_res.buildable_area_m2 - 176.0).abs() < 1.0e-6);
+
+        // 2. Reverse / Station 1 command: rotate to vertex 2 and reverse
+        let pending_edit = Arc::new(Mutex::new(None));
+        let mut rev_cmd = tools::ReverseDirectionCommand {
+            handle: Handle::new(22),
+            points: pts.clone(),
+            bulges: bulges.clone(),
+            closed: true,
+            angle_unit: survey::AngleUnit::DmsBearings,
+            reverse: true,
+            start_index: 1,
+            refresh_annotations: true,
+            active: true,
+            pending_edit: Arc::clone(&pending_edit),
+        };
+        let mut rvals = HashMap::new();
+        rvals.insert("reverse".to_string(), DialogValue::Bool(true));
+        rvals.insert(
+            "start_vertex".to_string(),
+            DialogValue::Choice {
+                index: 1,
+                text: "Vertex 2".to_string(),
+            },
+        );
+        rvals.insert("refresh".to_string(), DialogValue::Bool(true));
+        assert!(matches!(
+            rev_cmd.on_dialog_response(DialogResponse::Submitted(rvals)),
+            CommandStep::Dispatch(ref s) if s == "PL_APPLY_EDIT"
+        ));
+        let rev_edit = pending_edit.lock().unwrap().take().unwrap();
+        assert_eq!(rev_edit.origin, [20.0, 0.0, 0.0]);
+        assert!(rev_edit.refresh_annotations);
+        assert!((rev_edit.boundary.area.unwrap() - 300.0).abs() < 1.0e-6);
+
+        // 3. Export & Closure Report command generates valid report & queues CSV + TXT
+        let pending_exp = Arc::new(Mutex::new(None));
+        let closure = survey::closure_report_from_boundary(&survey::boundary_from_points(
+            &pts, &bulges, true,
+        ));
+        let mut exp_cmd = tools::ExportReportCommand {
+            points: pts,
+            bulges,
+            closed: true,
+            angle_unit: survey::AngleUnit::DmsBearings,
+            closure,
+            csv_path: String::new(),
+            save_txt: true,
+            error: None,
+            active: true,
+            pending_export: Arc::clone(&pending_exp),
+            shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
+        };
+        let mut evals = HashMap::new();
+        evals.insert(
+            "csv_path".to_string(),
+            DialogValue::Text("parcel_out".to_string()),
+        );
+        evals.insert("save_txt".to_string(), DialogValue::Bool(true));
+        assert!(matches!(
+            exp_cmd.on_dialog_response(DialogResponse::Submitted(evals)),
+            CommandStep::Dispatch(ref s) if s == "PL_APPLY_EXPORT"
+        ));
+        let exp_res = pending_exp.lock().unwrap().take().unwrap();
+        assert_eq!(exp_res.csv_path, "parcel_out.csv");
+        assert!(exp_res.csv_content.starts_with("Distance,N/S,Bearing,E/W"));
+        let (txt_path, txt_body) = exp_res.report_txt.unwrap();
+        assert_eq!(txt_path, "parcel_out_report.txt");
+        assert!(txt_body.contains("Perimeter: 70.0000 m"));
     }
 }

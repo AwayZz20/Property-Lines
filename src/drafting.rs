@@ -1,3 +1,4 @@
+use ocs_plugin_api::dialog::SketchItem;
 use ocs_plugin_api::host::acadrust::entities::mtext::AttachmentPoint;
 use ocs_plugin_api::host::acadrust::entities::table::{
     CellRange, CellStyle, CellStylePropertyFlags,
@@ -10,11 +11,14 @@ use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use ocs_plugin_api::host::acadrust::{Color, LineWeight, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, HostSettingValue, LayerConfig, PreviewWire, TableOperation};
 
-use crate::survey::{self, AngleUnit, BearingFormat, Boundary};
+use crate::survey::{self, AngleUnit, AreaUnit, BearingFormat, Boundary};
 
 pub const XDATA_APP: &str = "OPENCAD_PROPERTY_LINES";
+pub const XDATA_META_APP: &str = "OPENCAD_PROPERTY_LINES_META";
 pub const PROPERTY_LINE_LINETYPE: &str = "PROPERTY_LINE";
 pub const DEFAULT_PROPERTY_LINE_LAYER: &str = "Property Line";
+pub const SETBACK_LINETYPE: &str = "PROPERTY_SETBACK";
+pub const DEFAULT_SETBACK_LAYER: &str = "Property Setback";
 pub const NORTH_BLOCK_NAME: &str = "OCS_NORTH_ARROW";
 
 const TAG_KIND_SEGMENT: &str = "tag";
@@ -22,14 +26,17 @@ const TAG_KIND_STATION: &str = "station";
 const TAG_KIND_TABLE: &str = "table";
 const TAG_KIND_AREA: &str = "area";
 const TAG_KIND_NORTH: &str = "north";
+const TAG_KIND_SETBACK: &str = "setback";
 
 #[derive(Debug, Clone)]
 pub struct SegmentGeometry {
     pub station: String,
+    pub start: [f64; 3],
     pub bulge: f64,
     pub chord_length: f64,
     pub arc_length: f64,
     pub radius: Option<f64>,
+    pub delta_rad: Option<f64>,
     pub dx: f64,
     pub dy: f64,
     pub midpoint: [f64; 3],
@@ -46,12 +53,27 @@ impl SegmentGeometry {
         }
     }
 
-    pub fn format_distance_cell(&self, decimals: usize) -> String {
-        if let Some(r) = self.radius {
-            format!("{:.decimals$} (R={r:.decimals$})", self.display_distance())
-        } else {
-            format!("{:.decimals$}", self.display_distance())
+    pub fn format_distance_cell(&self, decimals: usize, include_inline_radius: bool) -> String {
+        if include_inline_radius {
+            if let Some(r) = self.radius {
+                return format!("{:.decimals$} (R={r:.decimals$})", self.display_distance());
+            }
         }
+        format!("{:.decimals$}", self.display_distance())
+    }
+
+    pub fn format_curve_cell(&self, decimals: usize) -> String {
+        let (Some(r), Some(delta)) = (self.radius, self.delta_rad) else {
+            return "-".to_string();
+        };
+        let total_sec = (delta.to_degrees() * 3600.0).round() as u64;
+        let deg = total_sec / 3600;
+        let min = (total_sec % 3600) / 60;
+        let sec = total_sec % 60;
+        format!(
+            "R={r:.decimals$} Δ={deg}°{min:02}'{sec:02}\" C={:.decimals$}",
+            self.chord_length
+        )
     }
 
     pub fn format_direction(&self, unit: AngleUnit, format: BearingFormat) -> String {
@@ -146,6 +168,138 @@ pub fn ensure_property_line_layer(host: &mut dyn HostApi) -> String {
     active_layer_name(host)
 }
 
+/// Ensures the dashed `PROPERTY_SETBACK` linetype and a dedicated setback layer
+/// (`Property Setback` or an existing Spanish equivalent) exist in the drawing.
+pub fn ensure_setback_layer(host: &mut dyn HostApi) -> String {
+    if !host.document().line_types.contains(SETBACK_LINETYPE) {
+        let _ = host.table_operation(TableOperation::LinetypeCreate {
+            name: SETBACK_LINETYPE.to_string(),
+            description: "Property Setback _ _ _ _ _".to_string(),
+            pattern: vec![0.8, -0.4],
+        });
+    }
+    let candidates = [
+        "Property Setback",
+        "Retranqueo",
+        "Retranqueos",
+        "Retiro",
+        "Retiros",
+    ];
+    let existing = host
+        .document()
+        .layers
+        .iter()
+        .find_map(|layer| {
+            candidates
+                .iter()
+                .any(|c| layer.name.eq_ignore_ascii_case(c))
+                .then(|| layer.name.clone())
+        });
+    if let Some(name) = existing {
+        return name;
+    }
+    let has_lt = host.document().line_types.contains(SETBACK_LINETYPE);
+    let config = LayerConfig {
+        name: DEFAULT_SETBACK_LAYER.to_string(),
+        color: Some(Color::from_index(30)),
+        linetype: has_lt.then(|| SETBACK_LINETYPE.to_string()),
+        lineweight: Some(LineWeight::Value(18)),
+        ..Default::default()
+    };
+    if host.add_layer(config).is_some()
+        || host.document().layers.contains(DEFAULT_SETBACK_LAYER)
+    {
+        return DEFAULT_SETBACK_LAYER.to_string();
+    }
+    active_layer_name(host)
+}
+
+/// Builds the read-only Properties-panel metadata record (`OPENCAD_PROPERTY_LINES_META`)
+/// while preserving any hidden `cfg_*` keys already attached to the entity.
+pub fn build_meta_record(
+    boundary: &Boundary,
+    angle_unit: AngleUnit,
+    existing_meta: Option<&ExtendedDataRecord>,
+) -> ExtendedDataRecord {
+    let report = survey::closure_report_from_boundary(boundary);
+    let mut record = ExtendedDataRecord::new(XDATA_META_APP);
+    let entries = [
+        ("status", if report.closed { "Closed".to_string() } else { "Open".to_string() }),
+        ("vertices", boundary.vertices.len().to_string()),
+        ("perimeter", format!("{:.3} m", report.perimeter)),
+        (
+            "area_m2",
+            report
+                .area
+                .map(|a| format!("{} m²", survey::format_grouped_number(a, 2, true)))
+                .unwrap_or_else(|| "N/A".to_string()),
+        ),
+        (
+            "area_ha",
+            report
+                .area
+                .map(|a| {
+                    format!(
+                        "{} ha",
+                        survey::format_grouped_number(AreaUnit::Hectares.convert_from_m2(a), 4, true)
+                    )
+                })
+                .unwrap_or_else(|| "N/A".to_string()),
+        ),
+        ("closure_gap", format!("{:.4} m", report.closure_gap)),
+        ("precision", report.precision_text()),
+        ("angle_unit", angle_unit.display_name().to_string()),
+    ];
+    for (k, v) in entries {
+        record.add_value(XDataValue::String(format!("{k}={v}")));
+    }
+    // Preserve hidden `cfg_*` entries (ignored by Properties panel, used by PL_REFRESH).
+    if let Some(prev) = existing_meta {
+        for value in &prev.values {
+            if let XDataValue::String(s) = value {
+                if s.starts_with("cfg_") {
+                    record.add_value(XDataValue::String(s.clone()));
+                }
+            }
+        }
+    }
+    record
+}
+
+pub fn read_meta_value<'a>(
+    record: Option<&'a ExtendedDataRecord>,
+    key: &str,
+) -> Option<&'a str> {
+    let record = record?;
+    for value in &record.values {
+        if let XDataValue::String(s) = value {
+            if let Some((k, v)) = s.split_once('=') {
+                if k == key {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn upsert_meta_kv(
+    existing: Option<&ExtendedDataRecord>,
+    boundary: &Boundary,
+    angle_unit: AngleUnit,
+    key: &str,
+    val: &str,
+) -> ExtendedDataRecord {
+    let mut record = build_meta_record(boundary, angle_unit, existing);
+    let prefix = format!("{key}=");
+    record.values.retain(|v| match v {
+        XDataValue::String(s) => !s.starts_with(&prefix),
+        _ => true,
+    });
+    record.add_value(XDataValue::String(format!("{key}={val}")));
+    record
+}
+
 pub fn make_property_polyline(
     origin: [f64; 3],
     boundary: &Boundary,
@@ -169,6 +323,37 @@ pub fn make_property_polyline(
         .common
         .extended_data
         .upsert_record(table_record(table_csv));
+    let unit = survey::csv_angle_unit(table_csv);
+    polyline
+        .common
+        .extended_data
+        .upsert_record(build_meta_record(boundary, unit, None));
+    polyline
+}
+
+pub fn make_setback_polyline(
+    owner: Handle,
+    points: &[[f64; 3]],
+    bulges: &[f64],
+    layer: &str,
+) -> LwPolyline {
+    let mut polyline = LwPolyline::new();
+    polyline.common.layer = layer.to_string();
+    polyline.common.linetype = "ByLayer".to_string();
+    polyline.common.color = Color::ByLayer;
+    polyline.common.line_weight = LineWeight::ByLayer;
+    polyline.elevation = points.first().map(|p| p[2]).unwrap_or(0.0);
+    polyline.is_closed = true;
+    for (i, pt) in points.iter().enumerate() {
+        polyline.add_point_with_bulge(
+            Vector2::new(pt[0], pt[1]),
+            bulges.get(i).copied().unwrap_or(0.0),
+        );
+    }
+    polyline
+        .common
+        .extended_data
+        .upsert_record(annotation_record(TAG_KIND_SETBACK, owner));
     polyline
 }
 
@@ -238,6 +423,47 @@ pub fn entity_belongs_to_annotation(
 ) -> bool {
     let owner_tag = format!("{owner:?}");
     entity_matches_annotation_owner(entity, &owner_tag, kinds)
+}
+
+pub fn has_annotations_of_kind(
+    host: &dyn HostApi,
+    owner: Handle,
+    kinds: &[&str],
+) -> bool {
+    let owner_tag = format!("{owner:?}");
+    host.document()
+        .entities()
+        .any(|entity| entity_matches_annotation_owner(entity, &owner_tag, kinds))
+}
+
+pub fn find_existing_annotation_insertion(
+    host: &dyn HostApi,
+    owner: Handle,
+    kind: &str,
+) -> Option<[f64; 3]> {
+    let owner_tag = format!("{owner:?}");
+    host.document()
+        .entities()
+        .find(|entity| entity_matches_annotation_owner(entity, &owner_tag, &[kind]))
+        .and_then(|entity| match entity {
+            EntityType::MText(m) => Some([m.insertion_point.x, m.insertion_point.y, m.insertion_point.z]),
+            EntityType::Table(t) => Some([t.insertion_point.x, t.insertion_point.y, t.insertion_point.z]),
+            _ => None,
+        })
+}
+
+/// If `entity` is a plugin annotation (`ann:<kind>:<owner>`), resolves its owning polyline [`Handle`].
+pub fn resolve_annotation_owner(host: &dyn HostApi, entity: &EntityType) -> Option<Handle> {
+    let record = entity.common().extended_data.get_record(XDATA_APP)?;
+    let XDataValue::String(tag) = record.values.first()? else {
+        return None;
+    };
+    let rest = tag.strip_prefix("ann:")?;
+    let (_kind, owner_part) = rest.split_once(':')?;
+    host.document()
+        .entities()
+        .find(|e| format!("{:?}", e.common().handle) == owner_part)
+        .map(|e| e.common().handle)
 }
 
 pub fn remove_existing_annotations(
@@ -424,17 +650,17 @@ pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Ve
             continue;
         }
         let bulge = clean_bulges[i];
-        let (arc_length, radius) = if bulge.abs() > 1.0e-12 {
+        let (arc_length, radius, delta_rad) = if bulge.abs() > 1.0e-12 {
             let theta = 4.0 * bulge.abs().atan();
             let sin_half = (theta / 2.0).sin().abs();
             if sin_half > 1.0e-12 {
                 let r = chord / (2.0 * sin_half);
-                (r * theta, Some(r))
+                (r * theta, Some(r), Some(theta))
             } else {
-                (chord, None)
+                (chord, None, None)
             }
         } else {
-            (chord, None)
+            (chord, None, None)
         };
         // Arc sagitta along right perpendicular (dy, -dx) weighted by bulge
         let mid_x = (a[0] + b[0]) * 0.5 + 0.5 * bulge * dy;
@@ -452,10 +678,12 @@ pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Ve
         let station_end = if closed && next == 0 { 1 } else { next + 1 };
         segments.push(SegmentGeometry {
             station: format!("{station_start}-{station_end}"),
+            start: a,
             bulge,
             chord_length: chord,
             arc_length,
             radius,
+            delta_rad,
             dx,
             dy,
             midpoint: [mid_x, mid_y, a[2]],
@@ -664,61 +892,135 @@ fn table_direction_header(angle_unit: AngleUnit) -> &'static str {
     match angle_unit {
         AngleUnit::DmsBearings => "Rumbo",
         AngleUnit::Gons => "Azimut (gon)",
+        AngleUnit::AzimuthDeg => "Azimut (°)",
     }
 }
 
-pub fn table_layout_metrics(
+#[derive(Debug, Clone)]
+pub struct TableBuildOptions<'a> {
+    pub title: &'a str,
+    pub text_height: f64,
+    pub decimals: usize,
+    pub compact_bearing: bool,
+    pub angle_unit: AngleUnit,
+    pub include_summary_row: bool,
+    pub include_coordinates: bool,
+    pub include_curve_column: bool,
+    pub closed_area: Option<f64>,
+    pub total_perimeter: f64,
+}
+
+fn format_table_summary_text(opts: &TableBuildOptions<'_>) -> String {
+    let perim = survey::format_grouped_number(opts.total_perimeter, opts.decimals, true);
+    if let Some(area) = opts.closed_area {
+        let area_m2 = survey::format_grouped_number(area, opts.decimals, true);
+        let area_ha = survey::format_grouped_number(
+            AreaUnit::Hectares.convert_from_m2(area),
+            opts.decimals.max(4),
+            true,
+        );
+        format!("Perímetro: {perim} m  |  Área: {area_m2} m² ({area_ha} ha)")
+    } else {
+        format!("Perímetro: {perim} m  |  Poligonal abierta")
+    }
+}
+
+pub fn table_layout_metrics_with_options(
     segments: &[SegmentGeometry],
-    title: &str,
-    text_height: f64,
-    decimals: usize,
-    compact_bearing: bool,
-    angle_unit: AngleUnit,
+    opts: &TableBuildOptions<'_>,
 ) -> (Vec<f64>, Vec<f64>) {
-    let bearing_fmt = if compact_bearing {
+    let bearing_fmt = if opts.compact_bearing {
         BearingFormat::Compact
     } else {
         BearingFormat::Spaced
     };
-    let mut max_station_chars = "Estación".chars().count();
-    let mut max_dist_chars = "Distancia".chars().count();
-    let mut max_bearing_chars = table_direction_header(angle_unit).chars().count();
+    let mut headers: Vec<&str> = vec!["Estación"];
+    if opts.include_coordinates {
+        headers.push("Norte (Y)");
+        headers.push("Este (X)");
+    }
+    headers.push("Distancia");
+    headers.push(table_direction_header(opts.angle_unit));
+    if opts.include_curve_column {
+        headers.push("Curva (R / Δ / C)");
+    }
+
+    let mut max_chars: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut min_mults: Vec<f64> = Vec::with_capacity(headers.len());
+    min_mults.push(9.0); // Estación
+    if opts.include_coordinates {
+        min_mults.push(11.0); // Norte
+        min_mults.push(11.0); // Este
+    }
+    min_mults.push(10.0); // Distancia
+    min_mults.push(13.5); // Dirección
+    if opts.include_curve_column {
+        min_mults.push(16.0); // Curva
+    }
+
     for seg in segments {
-        max_station_chars = max_station_chars.max(seg.station.chars().count());
-        let d = seg.format_distance_cell(decimals);
-        max_dist_chars = max_dist_chars.max(d.chars().count());
-        let b = seg.format_direction(angle_unit, bearing_fmt);
-        max_bearing_chars = max_bearing_chars.max(b.chars().count());
+        let mut col = 0usize;
+        max_chars[col] = max_chars[col].max(seg.station.chars().count());
+        col += 1;
+        if opts.include_coordinates {
+            let north = format!("{:.*}", opts.decimals, seg.start[1]);
+            let east = format!("{:.*}", opts.decimals, seg.start[0]);
+            max_chars[col] = max_chars[col].max(north.chars().count());
+            col += 1;
+            max_chars[col] = max_chars[col].max(east.chars().count());
+            col += 1;
+        }
+        let d = seg.format_distance_cell(opts.decimals, !opts.include_curve_column);
+        max_chars[col] = max_chars[col].max(d.chars().count());
+        col += 1;
+        let b = seg.format_direction(opts.angle_unit, bearing_fmt);
+        max_chars[col] = max_chars[col].max(b.chars().count());
+        col += 1;
+        if opts.include_curve_column {
+            let c = seg.format_curve_cell(opts.decimals);
+            max_chars[col] = max_chars[col].max(c.chars().count());
+        }
     }
 
-    let h_margin = text_height * 0.65;
-    let char_w = text_height * 0.92;
-    let mut col0 = (max_station_chars as f64 * char_w + 2.0 * h_margin).max(text_height * 9.0);
-    let mut col1 = (max_dist_chars as f64 * char_w + 2.0 * h_margin).max(text_height * 10.0);
-    let mut col2 = (max_bearing_chars as f64 * char_w + 2.0 * h_margin).max(text_height * 13.5);
+    let h_margin = opts.text_height * 0.65;
+    let char_w = opts.text_height * 0.92;
+    let mut col_widths: Vec<f64> = max_chars
+        .iter()
+        .zip(min_mults.iter())
+        .map(|(&chars, &min_m)| (chars as f64 * char_w + 2.0 * h_margin).max(opts.text_height * min_m))
+        .collect();
 
-    let title_text = effective_table_title(title);
-    let title_min =
-        title_text.chars().count() as f64 * (text_height * 1.15 * 0.95) + 2.0 * h_margin;
-    let total = col0 + col1 + col2;
-    if title_min > total {
-        let extra = (title_min - total) / 3.0;
-        col0 += extra;
-        col1 += extra;
-        col2 += extra;
+    let title_text = effective_table_title(opts.title);
+    let mut wide_min =
+        title_text.chars().count() as f64 * (opts.text_height * 1.15 * 0.95) + 2.0 * h_margin;
+    if opts.include_summary_row {
+        let summary = format_table_summary_text(opts);
+        let summary_min = summary.chars().count() as f64 * char_w + 2.0 * h_margin;
+        wide_min = wide_min.max(summary_min);
+    }
+    let total: f64 = col_widths.iter().sum();
+    if wide_min > total && !col_widths.is_empty() {
+        let extra = (wide_min - total) / col_widths.len() as f64;
+        for w in &mut col_widths {
+            *w += extra;
+        }
     }
 
-    let title_h = text_height * 2.4;
-    let header_h = text_height * 2.0;
-    let data_h = text_height * 1.85;
-    let mut row_heights = Vec::with_capacity(segments.len() + 2);
+    let title_h = opts.text_height * 2.4;
+    let header_h = opts.text_height * 2.0;
+    let data_h = opts.text_height * 1.85;
+    let extra_rows = usize::from(opts.include_summary_row);
+    let mut row_heights = Vec::with_capacity(segments.len() + 2 + extra_rows);
     row_heights.push(title_h);
     row_heights.push(header_h);
     for _ in segments {
         row_heights.push(data_h);
     }
+    if opts.include_summary_row {
+        row_heights.push(opts.text_height * 2.1);
+    }
 
-    (vec![col0, col1, col2], row_heights)
+    (col_widths, row_heights)
 }
 
 pub fn table_preview_wires(
@@ -809,30 +1111,22 @@ fn set_styled_cell(
     }
 }
 
-pub fn build_bearings_table(
+pub fn build_bearings_table_with_options(
     owner: Option<Handle>,
     segments: &[SegmentGeometry],
-    title: &str,
+    opts: &TableBuildOptions<'_>,
     insertion: [f64; 3],
     layer: &str,
-    text_height: f64,
-    decimals: usize,
-    compact_bearing: bool,
-    angle_unit: AngleUnit,
     table_style_handle: Option<Handle>,
 ) -> Table {
-    let total_rows = segments.len() + 2;
-    let (col_widths, row_heights) = table_layout_metrics(
-        segments,
-        title,
-        text_height,
-        decimals,
-        compact_bearing,
-        angle_unit,
-    );
-    let mut table = TableBuilder::new(total_rows, 3)
+    let extra_rows = usize::from(opts.include_summary_row);
+    let total_rows = segments.len() + 2 + extra_rows;
+    let (col_widths, row_heights) = table_layout_metrics_with_options(segments, opts);
+    let num_cols = col_widths.len();
+
+    let mut table = TableBuilder::new(total_rows, num_cols)
         .at(Vector3::new(insertion[0], insertion[1], insertion[2]))
-        .row_height(text_height * 1.85)
+        .row_height(opts.text_height * 1.85)
         .column_width(col_widths[0])
         .build();
     table.common.layer = layer.to_string();
@@ -845,9 +1139,9 @@ pub fn build_bearings_table(
             .upsert_record(annotation_record(TAG_KIND_TABLE, owner_handle));
     }
 
-    let margin = text_height * 0.45;
+    let margin = opts.text_height * 0.45;
     table.base_style = Some(cell_style_with(
-        text_height,
+        opts.text_height,
         CellAlignment::MiddleCenter,
         margin,
     ));
@@ -858,9 +1152,9 @@ pub fn build_bearings_table(
     for (idx, (row, height)) in table.rows.iter_mut().zip(row_heights.iter()).enumerate() {
         row.height = *height;
         let row_text_height = match idx {
-            0 => text_height * 1.15,
-            1 => text_height * 1.05,
-            _ => text_height,
+            0 => opts.text_height * 1.15,
+            1 => opts.text_height * 1.05,
+            _ => opts.text_height,
         };
         row.style = Some(cell_style_with(
             row_text_height,
@@ -869,68 +1163,157 @@ pub fn build_bearings_table(
         ));
     }
 
-    let title_text = effective_table_title(title);
+    let title_text = effective_table_title(opts.title);
     set_styled_cell(
         &mut table,
         0,
         0,
         title_text,
-        text_height * 1.15,
+        opts.text_height * 1.15,
         CellAlignment::MiddleCenter,
         margin,
     );
-    table.merge_cells(CellRange::new(0, 0, 0, 2));
+    table.merge_cells(CellRange::new(0, 0, 0, num_cols - 1));
 
-    let headers = ["Estación", "Distancia", table_direction_header(angle_unit)];
+    let mut headers: Vec<&str> = vec!["Estación"];
+    if opts.include_coordinates {
+        headers.push("Norte (Y)");
+        headers.push("Este (X)");
+    }
+    headers.push("Distancia");
+    headers.push(table_direction_header(opts.angle_unit));
+    if opts.include_curve_column {
+        headers.push("Curva (R / Δ / C)");
+    }
     for (col_idx, header) in headers.iter().enumerate() {
         set_styled_cell(
             &mut table,
             1,
             col_idx,
             header,
-            text_height * 1.05,
+            opts.text_height * 1.05,
             CellAlignment::MiddleCenter,
             margin,
         );
     }
 
-    let bearing_fmt = if compact_bearing {
+    let bearing_fmt = if opts.compact_bearing {
         BearingFormat::Compact
     } else {
         BearingFormat::Spaced
     };
     for (idx, seg) in segments.iter().enumerate() {
         let row_idx = idx + 2;
+        let mut col = 0usize;
         set_styled_cell(
             &mut table,
             row_idx,
-            0,
+            col,
             &seg.station,
-            text_height,
+            opts.text_height,
             CellAlignment::MiddleCenter,
             margin,
         );
+        col += 1;
+        if opts.include_coordinates {
+            set_styled_cell(
+                &mut table,
+                row_idx,
+                col,
+                &format!("{:.*}", opts.decimals, seg.start[1]),
+                opts.text_height,
+                CellAlignment::MiddleRight,
+                margin,
+            );
+            col += 1;
+            set_styled_cell(
+                &mut table,
+                row_idx,
+                col,
+                &format!("{:.*}", opts.decimals, seg.start[0]),
+                opts.text_height,
+                CellAlignment::MiddleRight,
+                margin,
+            );
+            col += 1;
+        }
         set_styled_cell(
             &mut table,
             row_idx,
-            1,
-            &seg.format_distance_cell(decimals),
-            text_height,
+            col,
+            &seg.format_distance_cell(opts.decimals, !opts.include_curve_column),
+            opts.text_height,
             CellAlignment::MiddleRight,
             margin,
         );
+        col += 1;
         set_styled_cell(
             &mut table,
             row_idx,
-            2,
-            &seg.format_direction(angle_unit, bearing_fmt),
-            text_height,
+            col,
+            &seg.format_direction(opts.angle_unit, bearing_fmt),
+            opts.text_height,
             CellAlignment::MiddleLeft,
             margin,
         );
+        col += 1;
+        if opts.include_curve_column {
+            set_styled_cell(
+                &mut table,
+                row_idx,
+                col,
+                &seg.format_curve_cell(opts.decimals),
+                opts.text_height,
+                CellAlignment::MiddleLeft,
+                margin,
+            );
+        }
+    }
+
+    if opts.include_summary_row {
+        let summary_row = segments.len() + 2;
+        let summary_text = format_table_summary_text(opts);
+        set_styled_cell(
+            &mut table,
+            summary_row,
+            0,
+            &summary_text,
+            opts.text_height * 1.02,
+            CellAlignment::MiddleCenter,
+            margin,
+        );
+        table.merge_cells(CellRange::new(summary_row, 0, summary_row, num_cols - 1));
     }
 
     table
+}
+
+#[cfg(test)]
+pub fn build_bearings_table(
+    owner: Option<Handle>,
+    segments: &[SegmentGeometry],
+    title: &str,
+    insertion: [f64; 3],
+    layer: &str,
+    text_height: f64,
+    decimals: usize,
+    compact_bearing: bool,
+    angle_unit: AngleUnit,
+    table_style_handle: Option<Handle>,
+) -> Table {
+    let opts = TableBuildOptions {
+        title,
+        text_height,
+        decimals,
+        compact_bearing,
+        angle_unit,
+        include_summary_row: false,
+        include_coordinates: false,
+        include_curve_column: false,
+        closed_area: None,
+        total_perimeter: 0.0,
+    };
+    build_bearings_table_with_options(owner, segments, &opts, insertion, layer, table_style_handle)
 }
 
 pub fn cleanup_kinds_for_tags() -> &'static [&'static str] {
@@ -945,50 +1328,24 @@ pub fn cleanup_kinds_for_area() -> &'static [&'static str] {
     &[TAG_KIND_AREA]
 }
 
-pub fn parcel_centroid(points: &[[f64; 3]]) -> Option<[f64; 3]> {
-    if points.is_empty() {
-        return None;
-    }
-    if points.len() < 3 {
-        let n = points.len() as f64;
-        let sum = points
-            .iter()
-            .fold([0.0; 3], |acc, p| [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]);
-        return Some([sum[0] / n, sum[1] / n, sum[2] / n]);
-    }
-    let origin = points[0];
-    let z = points.iter().map(|p| p[2]).sum::<f64>() / points.len() as f64;
-    let mut twice_area = 0.0;
-    let mut cx = 0.0;
-    let mut cy = 0.0;
-    for i in 0..points.len() {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        let ax = a[0] - origin[0];
-        let ay = a[1] - origin[1];
-        let bx = b[0] - origin[0];
-        let by = b[1] - origin[1];
-        let cross = ax * by - bx * ay;
-        twice_area += cross;
-        cx += (ax + bx) * cross;
-        cy += (ay + by) * cross;
-    }
-    if twice_area.abs() > 1.0e-9 {
-        let factor = 1.0 / (3.0 * twice_area);
-        Some([origin[0] + cx * factor, origin[1] + cy * factor, z])
-    } else {
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in points {
-            min_x = min_x.min(p[0]);
-            max_x = max_x.max(p[0]);
-            min_y = min_y.min(p[1]);
-            max_y = max_y.max(p[1]);
-        }
-        Some([(min_x + max_x) * 0.5, (min_y + max_y) * 0.5, z])
-    }
+pub fn cleanup_kinds_for_table() -> &'static [&'static str] {
+    &[TAG_KIND_TABLE]
 }
 
+pub fn cleanup_kinds_for_setback() -> &'static [&'static str] {
+    &[TAG_KIND_SETBACK]
+}
+
+pub fn parcel_centroid_with_bulges(points: &[[f64; 3]], bulges: &[f64]) -> Option<[f64; 3]> {
+    survey::visual_interior_center(points, bulges)
+}
+
+#[cfg(test)]
+pub fn parcel_centroid(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    survey::visual_interior_center(points, &[])
+}
+
+#[cfg(test)]
 pub fn format_parcel_area(area_m2: f64, decimals: usize, prefix: &str, unit: &str) -> String {
     let number = format!("{area_m2:.decimals$}");
     let prefix = prefix.trim();
@@ -1006,8 +1363,15 @@ pub fn format_parcel_area(area_m2: f64, decimals: usize, prefix: &str, unit: &st
 }
 
 pub fn area_preview_wires(insertion: [f64; 3], text: &str, text_height: f64) -> Vec<PreviewWire> {
-    let half_w = (text.chars().count().max(6) as f64 * text_height * 0.85) * 0.5;
-    let half_h = text_height * 0.9;
+    let line_count = text.split("\\P").count().max(1) as f64;
+    let max_chars = text
+        .split("\\P")
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let half_w = (max_chars as f64 * text_height * 0.85) * 0.5;
+    let half_h = text_height * (0.9 * line_count);
     let [x, y, z] = insertion;
     let cross = text_height * 0.45;
     vec![
@@ -1037,6 +1401,26 @@ pub fn build_area_label_entity(
         .common
         .extended_data
         .upsert_record(annotation_record(TAG_KIND_AREA, owner));
+    EntityType::MText(Box::new(mtext))
+}
+
+pub fn build_setback_area_label_entity(
+    owner: Handle,
+    insertion: [f64; 3],
+    layer: &str,
+    text: &str,
+    text_height: f64,
+) -> EntityType {
+    let mut mtext = MText::with_value(text, Vector3::new(insertion[0], insertion[1], insertion[2]))
+        .with_height(text_height);
+    mtext.common.layer = layer.to_string();
+    mtext.common.linetype = "Continuous".to_string();
+    mtext.attachment_point = AttachmentPoint::MiddleCenter;
+    mtext.rectangle_width = 0.0;
+    mtext
+        .common
+        .extended_data
+        .upsert_record(annotation_record(TAG_KIND_SETBACK, owner));
     EntityType::MText(Box::new(mtext))
 }
 
@@ -1179,4 +1563,174 @@ pub fn build_north_insert(
         .extended_data
         .upsert_record(annotation_record(TAG_KIND_NORTH, Handle::NULL));
     EntityType::Insert(insert)
+}
+
+/// Builds a live 2D `DialogControl::Sketch` preview for a property boundary
+/// (and optional inner setback polygon) in screen coordinates (`+Y` down, North up).
+pub fn build_dialog_sketch_preview(
+    boundary: Option<&Boundary>,
+    setback_overlay: Option<(&[[f64; 3]], &[f64])>,
+    origin_offset: [f64; 2],
+    width: f32,
+    height: f32,
+) -> Vec<SketchItem> {
+    let mut items = Vec::new();
+    let frame_color = Some([110, 120, 135]);
+    items.push(SketchItem::Polyline {
+        points: vec![
+            [1.0, 1.0],
+            [width - 1.0, 1.0],
+            [width - 1.0, height - 1.0],
+            [1.0, height - 1.0],
+        ],
+        closed: true,
+        color: frame_color,
+    });
+    // Compact North indicator in top-right corner
+    let nx = width - 16.0;
+    items.push(SketchItem::Line {
+        from: [nx, 24.0],
+        to: [nx, 11.0],
+        color: Some([140, 195, 245]),
+    });
+    items.push(SketchItem::Polyline {
+        points: vec![[nx - 3.5, 15.0], [nx, 10.5], [nx + 3.5, 15.0]],
+        closed: false,
+        color: Some([140, 195, 245]),
+    });
+    items.push(SketchItem::Text {
+        at: [nx - 4.0, 25.0],
+        text: "N".to_string(),
+        size: 9.0,
+        color: Some([140, 195, 245]),
+    });
+
+    let Some(boundary) = boundary else {
+        items.push(SketchItem::Text {
+            at: [14.0, height * 0.5 - 6.0],
+            text: "Enter segment distances & angles to preview boundary".to_string(),
+            size: 11.0,
+            color: Some([150, 158, 170]),
+        });
+        return items;
+    };
+    if boundary.vertices.len() < 2 {
+        return items;
+    }
+
+    let pts3: Vec<[f64; 3]> = boundary
+        .vertices
+        .iter()
+        .map(|v| [v.x + origin_offset[0], v.y + origin_offset[1], 0.0])
+        .collect();
+    let bulges: Vec<f64> = boundary.vertices.iter().map(|v| v.bulge).collect();
+    let main_ring = survey::sample_polygon_ring(&pts3, &bulges, boundary.closed, 16);
+    if main_ring.len() < 2 {
+        return items;
+    }
+
+    let setback_ring = setback_overlay.map(|(sp, sb)| survey::sample_polygon_ring(sp, sb, true, 16));
+
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in &main_ring {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    if let Some(sr) = &setback_ring {
+        for p in sr {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+    }
+
+    let pad = 22.0_f64;
+    let span_x = (max_x - min_x).max(1.0e-6);
+    let span_y = (max_y - min_y).max(1.0e-6);
+    let avail_w = (width as f64 - 2.0 * pad - 18.0).max(10.0);
+    let avail_h = (height as f64 - 2.0 * pad).max(10.0);
+    let scale = (avail_w / span_x).min(avail_h / span_y);
+    let draw_w = span_x * scale;
+    let draw_h = span_y * scale;
+    let left = pad + (avail_w - draw_w) * 0.5;
+    let top = pad + (avail_h - draw_h) * 0.5;
+
+    let to_screen = |x: f64, y: f64| -> [f32; 2] {
+        [
+            (left + (x - min_x) * scale) as f32,
+            (top + (max_y - y) * scale) as f32,
+        ]
+    };
+
+    let main_color = if boundary.closed {
+        Some([80, 195, 255])
+    } else {
+        Some([235, 195, 85])
+    };
+    let screen_main: Vec<[f32; 2]> = main_ring.iter().map(|p| to_screen(p[0], p[1])).collect();
+    items.push(SketchItem::Polyline {
+        points: screen_main,
+        closed: boundary.closed,
+        color: main_color,
+    });
+
+    // Draw closing gap indicator in coral-red when traverse is open
+    if !boundary.closed && boundary.vertices.len() >= 2 {
+        let p_first = to_screen(pts3[0][0], pts3[0][1]);
+        let last = pts3.last().unwrap();
+        let p_last = to_screen(last[0], last[1]);
+        items.push(SketchItem::Line {
+            from: p_last,
+            to: p_first,
+            color: Some([245, 105, 95]),
+        });
+    }
+
+    // Draw inner setback polygon when provided
+    if let Some(sr) = setback_ring {
+        if sr.len() >= 3 {
+            let screen_sb: Vec<[f32; 2]> = sr.iter().map(|p| to_screen(p[0], p[1])).collect();
+            items.push(SketchItem::Polyline {
+                points: screen_sb,
+                closed: true,
+                color: Some([245, 175, 65]),
+            });
+        }
+    }
+
+    // Highlight Station 1 and label vertices (up to 24 to stay legible)
+    let p0 = to_screen(pts3[0][0], pts3[0][1]);
+    let s = 3.0_f32;
+    items.push(SketchItem::Polyline {
+        points: vec![
+            [p0[0] - s, p0[1] - s],
+            [p0[0] + s, p0[1] - s],
+            [p0[0] + s, p0[1] + s],
+            [p0[0] - s, p0[1] + s],
+        ],
+        closed: true,
+        color: Some([80, 220, 130]),
+    });
+
+    if pts3.len() <= 24 {
+        for (i, pt) in pts3.iter().enumerate() {
+            let sp = to_screen(pt[0], pt[1]);
+            items.push(SketchItem::Text {
+                at: [sp[0] + 4.0, (sp[1] - 10.0).max(2.0)],
+                text: (i + 1).to_string(),
+                size: 9.5,
+                color: if i == 0 {
+                    Some([80, 220, 130])
+                } else {
+                    Some([200, 210, 225])
+                },
+            });
+        }
+    }
+
+    items
 }

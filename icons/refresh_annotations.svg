@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Refresh Annotations">
+  <path d="M19 11 A7 7 0 1 0 17.5 16.5" stroke="#D4D6D9" stroke-width="1.9" stroke-linecap="round" fill="none"/>
+  <polyline points="15.5,7.5 19.3,11.2 21.5,7" stroke="#6DB7ED" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="12" cy="12" r="2.1" fill="#6DB7ED"/>
+</svg>

@@ -1,18 +1,23 @@
 # Property Lines for Open CAD Studio
 
-Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, edit, annotate, and schedule property boundaries using survey distances, quadrant bearings, and arcs.
+Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, adjust, offset, edit, annotate, schedule, and export property boundaries using survey distances, quadrant bearings, azimuths, gons, and arcs.
 
 ## Features
 
-- **Property Line (`PL_CREATE`)**: Chooser dialog to create property boundaries by **Distances & Bearings** (`PL_TABLE_MODE`), **Interactive Sketch** (`PL_SKETCH`), or **2-Corner Rectangle** (`PL_SKETCH_RECT`), supporting both **Quadrant DMS (`0°–90°`)** and **GONS (`0–400 gon`, 4 decimals)** angle units.
-- **Sketch Mode (`PL_SKETCH`, `PL_SKETCH_RECT`)**: Live viewport preview showing segment distance and bearing/azimuth (`DMS` or `gon`), snapping/closing smoothly back to the start point or on `Enter`.
-- **Edit Table (`PL_EDIT`)**: Opens any property boundary polyline in the survey table editor to modify bearings/azimuths, distances, or arc parameters while keeping XDATA synchronized (with live switching between DMS and GONS).
-- **Tag Segments (`PL_TAG`)**: Annotates boundary edges on the outward side with rotated `MText` bearing/GONS + distance labels and optional perpendicular midpoint tick marks.
-- **Area Label (`PL_AREA`)**: Computes parcel area in `m²` and places a customizable `MText` area annotation (`Área: ... m²`) with cursor preview or automatic centroid placement.
-- **Data Table (`PL_TABLE`)**: Inserts a formatted **"Rumbos y Distancias"** CAD `Table` entity (`Estación | Distancia | Rumbo` or `Azimut (gon)`) with live placement preview and optional station vertex numbers (`1, 2, 3...`).
+- **Property Line (`PL_CREATE`)**: Chooser dialog to create property boundaries by **Distances & Bearings** (`PL_TABLE_MODE`), **Interactive Sketch** (`PL_SKETCH`), or **2-Corner Rectangle** (`PL_SKETCH_RECT`), supporting **Quadrant DMS (`0°–90°`)**, **GONS (`0–400 gon`, 4 decimals)**, and **Azimuth Degrees (`0°–360°`)**.
+- **Live 2D Preview & Typed Survey Table**: Interactive `TypedTable` with dropdown columns (`N/S`, `E/W`, `Line/Arc`, `R/L`), real-time 2D `Sketch` polygon preview, live Area / Perimeter / Closure Gap readout (`1:N`), and one-click **Bowditch Adjustment** directly inside the table dialog.
+- **Sketch Mode (`PL_SKETCH`, `PL_SKETCH_RECT`)**: Live viewport preview showing segment distance and direction (`DMS`, `gon`, or `0°–360°`), mid-command `Ctrl+Z` vertex undo, Ortho/Polar tracking anchor (`drafting_base`), and smooth snap/close back to start or on `Enter`.
+- **Edit Table (`PL_EDIT`) & Double-Click**: Double-click any property boundary polyline (or click **Edit Table**) to edit its survey table with automatic stale-XDATA detection after CAD grip/rotate/scale edits, live unit conversion, and optional automatic refresh of linked annotations.
+- **Bowditch Closure Adjustment (`PL_ADJUST`)**: Applies Compass Rule adjustment to distribute traverse misclosure ($\Delta X, \Delta Y$) proportionally across all surveyed legs while preserving arc geometry.
+- **Reverse Direction & Station 1 (`PL_REVERSE`, `PL_START_VERTEX`)**: Reverses traversal direction (CW ↔ CCW) preserving arc curvature and lets you pick which corner becomes Station `1`, with live preview.
+- **Property Setbacks / Retranqueos (`PL_SETBACK`)**: Computes uniform or per-side inward setback polygons (supporting both straight and curved boundaries) with live buildable-area preview (`m²` & `%`) and optional buildable-area label on a dashed `Property Setback` layer.
+- **Tag Segments (`PL_TAG`)**: Annotates boundary edges on the outward side with rotated `MText` direction + distance labels (including curve radius `R` on arcs) and optional perpendicular midpoint tick marks.
+- **Multi-Unit Area Label (`PL_AREA`)**: Computes parcel area with guaranteed interior placement (Pole of Inaccessibility for concave L/U-shaped parcels), thousands grouping, and primary + optional secondary units (`m²`, `ha`, `ft²`, `acres`, `tareas`, `v²`).
+- **Enhanced Data Table (`PL_TABLE`)**: Inserts a formatted **"Rumbos y Distancias"** CAD `Table` with optional **Norte/Este coordinates**, **Curve data (`R`, `Δ`, `C`)**, **bottom Perimeter & Area summary row**, **Replace existing table**, and centered corner station numbers (`1, 2, 3...`).
+- **Refresh Linked Annotations (`PL_REFRESH`)**: Regenerates linked tags, area label, corner stations, and data table in one undo step using each parcel's saved formatting settings.
 - **North Arrow Block (`PL_NORTH`)**: Creates and inserts a CAD North arrow block (`OCS_NORTH_ARROW`) with configurable scale, rotation (`degrees` or `gons`), and live viewport preview.
-- **Import CSV (`PL_IMPORT`)**: Imports survey tables directly from `.csv` files (see [examples/](examples/)).
-- **Persistent XDATA**: Survey definitions are stored in `OPENCAD_PROPERTY_LINES` XDATA on the polyline so drawings remain editable across save/reopen cycles.
+- **Import / Export CSV & Closure Report (`PL_IMPORT`, `PL_EXPORT`)**: Imports `.csv` survey tables (see [examples/](examples/)) and exports `.csv` + technical `.txt` traverse closure reports ($\Delta X, \Delta Y$, closure gap, `1:N` precision, multi-unit area).
+- **Native Integration**: Right-click context menu on Property Lines and read-only **"Property Line"** summary section in the native Properties palette (`OPENCAD_PROPERTY_LINES_META`) alongside backwards-compatible `OPENCAD_PROPERTY_LINES` XDATA.
 
 ## Installation
 
@@ -20,7 +25,7 @@ Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, edit, anno
 
 1. Open **Open CAD Studio** -> **Plugin Manager**.
 2. Search for **Property Lines** in the **Plugins** list (or under **Add from GitHub**, enter `AwayZz20/Property-Lines` and click **Add repository**).
-3. Select the latest compatible version (`v0.4.8+`) and click **Install**, then restart Open CAD Studio.
+3. Select the latest compatible version (`v0.5.0+`) and click **Install**, then restart Open CAD Studio.
 
 ### Option 2: Manual Install (Windows x86_64)
 
@@ -30,7 +35,7 @@ Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, edit, anno
 
 ## CSV Format
 
-Supports **Quadrant DMS** (`Distance,N/S,Bearing,E/W,Type,Radius,L/R`) and **GONS (0–400, 4 decimals)** (`Distance,Gons,Type,Radius,L/R`, see [examples/gons.csv](examples/gons.csv)):
+Supports **Quadrant DMS** (`Distance,N/S,Bearing,E/W,Type,Radius,L/R`), **GONS (0–400, 4 decimals)** (`Distance,Gons,Type,Radius,L/R`, see [examples/gons.csv](examples/gons.csv)), and **Azimuth Degrees (0°–360°)** (`Distance,Azimuth (deg),Type,Radius,L/R`):
 
 ```csv
 Distance,N/S,Bearing,E/W,Type,Radius,L/R
@@ -48,11 +53,20 @@ Distance,Gons,Type,Radius,L/R
 ,,Close,,
 ```
 
+```csv
+Distance,Azimuth (deg),Type,Radius,L/R
+20,90° 00' 00",Line,,
+15,180° 00' 00",Line,,
+20,270° 00' 00",Line,,
+,,Close,,
+```
+
 - Distances and arc radii use drawing units.
-- Bearings accept decimal degrees or degrees/minutes/seconds (`0`–`90`) with quadrants `N`/`S` and `E`/`W` (`+Y` = North, `+X` = East).
+- Bearings accept decimal degrees or DMS (`0°`–`90°`) with quadrants `N`/`S` and `E`/`W` (`+Y` = North, `+X` = East).
 - GONS accept clockwise azimuths from true North (`0.0000`–`400.0000`; `0` = North, `100` = East, `200` = South, `300` = West).
+- Azimuth Degrees accept clockwise azimuths from true North (`0°`–`360°` DMS or decimal).
 - `Type` accepts `Line` or `Arc` (`L/R` sets left/right arc curvature; radius must exceed half the chord).
-- Append `,,,,Close,,` (DMS) or `,,Close,,` (GONS) as the final row to close the polygon automatically.
+- Append `,,,,Close,,` (DMS) or `,,Close,,` (GONS / Azimuth Degrees) as the final row to close the polygon automatically.
 
 ## Build from Source
 

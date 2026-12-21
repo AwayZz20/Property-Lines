@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Reverse Direction and Station 1">
+  <path d="M6.5 9.5 A6.5 6.5 0 0 1 18 8.5" stroke="#6DB7ED" stroke-width="2" stroke-linecap="round" fill="none"/>
+  <polyline points="15,6 18.5,8.5 15.8,11.5" stroke="#6DB7ED" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M17.5 14.5 A6.5 6.5 0 0 1 6 15.5" stroke="#D4D6D9" stroke-width="2" stroke-linecap="round" fill="none"/>
+  <polyline points="9,18 5.5,15.5 8.2,12.5" stroke="#D4D6D9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>
