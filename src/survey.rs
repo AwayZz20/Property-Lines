@@ -94,7 +94,7 @@ pub fn format_quadrant_bearing(dx: f64, dy: f64, format: BearingFormat) -> Strin
     let sec = total_sec % 60;
     match format {
         BearingFormat::Spaced => format!("{ns} {deg}° {min:02}' {sec:02}\" {ew}"),
-        BearingFormat::Compact => format!("{ns}{deg}°{min}'{sec}\"{ew}"),
+        BearingFormat::Compact => format!("{ns}{deg}°{min:02}'{sec:02}\"{ew}"),
     }
 }
 
@@ -355,7 +355,9 @@ pub fn from_csv(contents: &str) -> Result<Boundary, String> {
             Row::Close => 0.0,
         })
         .sum();
-    let tolerance = 1.0e-7 * total.max(1.0);
+    // 4-decimal GONS has max angle rounding 0.00005 gon (~7.85e-7 rad), so by
+    // the triangle inequality a closed polygon's round-trip gap is <= ~1e-6 * total.
+    let tolerance = 2.0e-6 * total.max(1.0);
     let naturally_closed = gap <= tolerance;
     let closed = request_close || naturally_closed;
     if naturally_closed {
@@ -402,12 +404,15 @@ fn looks_like_gons_value(value: &str) -> bool {
 /// Parses an azimuth angle in gradians / gons (`0–400`).
 pub fn parse_gon(value: &str) -> Result<f64, String> {
     let mut trimmed = value.trim();
-    for suffix in [
-        "gradians", "grads", "grad", "gons", "gon", "GONS", "GON", "g", "G", "ᵍ",
-    ] {
-        if let Some(stripped) = trimmed.strip_suffix(suffix) {
-            trimmed = stripped.trim();
-            break;
+    if let Some(stripped) = trimmed.strip_suffix('ᵍ') {
+        trimmed = stripped.trim();
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        for suffix in ["gradians", "grads", "grad", "gons", "gon", "g"] {
+            if lower.ends_with(suffix) {
+                trimmed = trimmed[..trimmed.len() - suffix.len()].trim();
+                break;
+            }
         }
     }
     let gons: f64 = trimmed
@@ -596,6 +601,42 @@ mod tests {
         assert!(shape.closed);
         assert_eq!(shape.vertices.len(), 4);
         assert!((shape.area.unwrap() - 300.0).abs() < 1.0e-8);
+    }
+
+    #[test]
+    fn parse_gon_is_case_insensitive_and_compact_dms_is_zero_padded() {
+        assert!((parse_gon("100 Gon").unwrap() - 100.0).abs() < 1.0e-12);
+        assert!((parse_gon("200 GRAD").unwrap() - 200.0).abs() < 1.0e-12);
+        assert!((parse_gon("50.5 Gradians").unwrap() - 50.5).abs() < 1.0e-12);
+        assert!((parse_gon("75.1234ᵍ").unwrap() - 75.1234).abs() < 1.0e-12);
+
+        assert_eq!(
+            format_quadrant_bearing(10.0, 0.0, BearingFormat::Compact),
+            "N90°00'00\"E"
+        );
+        let rad = (5.0 / 60.0 + 3.0 / 3600.0_f64).to_radians();
+        assert_eq!(
+            format_quadrant_bearing(rad.sin(), rad.cos(), BearingFormat::Compact),
+            "N0°05'03\"E"
+        );
+    }
+
+    #[test]
+    fn non_axis_aligned_4dec_gons_triangle_stays_closed() {
+        // Exact triangle (0,0) -> (10,0) -> (3,7) -> (0,0) rounded to 4-decimal GONS.
+        let d2 = (-7.0_f64).hypot(7.0);
+        let d3 = (-3.0_f64).hypot(-7.0);
+        let az3 = (azimuth_gons_from_delta(-3.0, -7.0) * 10_000.0).round() / 10_000.0;
+        let csv = format!(
+            "Distance,Gons,Type,Radius,L/R\n\
+             10.000000000000,100.0000,Line,,R\n\
+             {d2:.12},350.0000,Line,,R\n\
+             {d3:.12},{az3:.4},Line,,R\n"
+        );
+        let shape = from_csv(&csv).unwrap();
+        assert!(shape.closed, "expected 4-decimal GONS triangle to stay closed (gap={})", shape.closure_gap);
+        assert_eq!(shape.vertices.len(), 3);
+        assert!((shape.area.unwrap() - 35.0).abs() < 1.0e-4);
     }
 }
 

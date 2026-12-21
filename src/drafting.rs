@@ -3,7 +3,7 @@ use ocs_plugin_api::host::acadrust::entities::table::{
     CellRange, CellStyle, CellStylePropertyFlags,
 };
 use ocs_plugin_api::host::acadrust::entities::{
-    Circle, Insert, Line, LwPolyline, MText, Solid, Table, TableBuilder, Text,
+    Circle, Insert, Line, LwPolyline, MText, Solid, Table, TableBuilder,
 };
 use ocs_plugin_api::host::acadrust::objects::CellAlignment;
 use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
@@ -29,6 +29,7 @@ pub struct SegmentGeometry {
     pub bulge: f64,
     pub chord_length: f64,
     pub arc_length: f64,
+    pub radius: Option<f64>,
     pub dx: f64,
     pub dy: f64,
     pub midpoint: [f64; 3],
@@ -42,6 +43,14 @@ impl SegmentGeometry {
             self.arc_length
         } else {
             self.chord_length
+        }
+    }
+
+    pub fn format_distance_cell(&self, decimals: usize) -> String {
+        if let Some(r) = self.radius {
+            format!("{:.decimals$} (R={r:.decimals$})", self.display_distance())
+        } else {
+            format!("{:.decimals$}", self.display_distance())
         }
     }
 
@@ -201,9 +210,9 @@ fn annotation_record(kind: &str, owner: Handle) -> ExtendedDataRecord {
     record
 }
 
-pub fn entity_belongs_to_annotation(
+fn entity_matches_annotation_owner(
     entity: &EntityType,
-    owner: Handle,
+    owner_tag: &str,
     kinds: &[&str],
 ) -> bool {
     let Some(record) = entity.common().extended_data.get_record(XDATA_APP) else {
@@ -212,9 +221,23 @@ pub fn entity_belongs_to_annotation(
     let Some(XDataValue::String(tag)) = record.values.first() else {
         return false;
     };
-    kinds
-        .iter()
-        .any(|kind| *tag == format!("ann:{kind}:{owner:?}"))
+    let Some(rest) = tag.strip_prefix("ann:") else {
+        return false;
+    };
+    let Some((kind, owner_part)) = rest.split_once(':') else {
+        return false;
+    };
+    owner_part == owner_tag && kinds.contains(&kind)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn entity_belongs_to_annotation(
+    entity: &EntityType,
+    owner: Handle,
+    kinds: &[&str],
+) -> bool {
+    let owner_tag = format!("{owner:?}");
+    entity_matches_annotation_owner(entity, &owner_tag, kinds)
 }
 
 pub fn remove_existing_annotations(
@@ -222,19 +245,20 @@ pub fn remove_existing_annotations(
     owner: Handle,
     kinds: &[&str],
 ) -> usize {
+    let owner_tag = format!("{owner:?}");
     let to_remove: Vec<Handle> = host
         .document()
         .entities()
-        .filter(|entity| entity_belongs_to_annotation(entity, owner, kinds))
+        .filter(|entity| entity_matches_annotation_owner(entity, &owner_tag, kinds))
         .map(|entity| entity.common().handle)
         .collect();
-    let mut removed = 0;
-    for handle in to_remove {
-        if host.remove_entity(handle) {
-            removed += 1;
-        }
+    if to_remove.is_empty() {
+        return 0;
     }
-    removed
+    host.remove_entities(to_remove)
+        .into_iter()
+        .filter(|&removed| removed)
+        .count()
 }
 
 pub fn extract_polyline(entity: &EntityType) -> Result<(Vec<[f64; 3]>, Vec<f64>, bool), String> {
@@ -330,17 +354,53 @@ pub fn extract_polyline(entity: &EntityType) -> Result<(Vec<[f64; 3]>, Vec<f64>,
     Ok((points, bulges, closed))
 }
 
+/// Collapses consecutive near-coincident vertices (`<= 1e-9`) while keeping
+/// the outgoing bulge of each collapsed position, and removes a trailing
+/// closing duplicate on closed polylines.
+pub fn dedup_polyline_points(
+    points: &[[f64; 3]],
+    bulges: &[f64],
+    closed: bool,
+) -> (Vec<[f64; 3]>, Vec<f64>) {
+    let mut clean_pts: Vec<[f64; 3]> = Vec::with_capacity(points.len());
+    let mut clean_bulges: Vec<f64> = Vec::with_capacity(points.len());
+    for (i, &p) in points.iter().enumerate() {
+        let b = bulges.get(i).copied().unwrap_or(0.0);
+        if let Some(&prev) = clean_pts.last() {
+            if (p[0] - prev[0]).hypot(p[1] - prev[1]) <= 1.0e-9 {
+                if let Some(last_b) = clean_bulges.last_mut() {
+                    *last_b = b;
+                }
+                continue;
+            }
+        }
+        clean_pts.push(p);
+        clean_bulges.push(b);
+    }
+    if closed && clean_pts.len() > 2 {
+        let first = clean_pts[0];
+        if let Some(&last) = clean_pts.last() {
+            if (last[0] - first[0]).hypot(last[1] - first[1]) <= 1.0e-9 {
+                clean_pts.pop();
+                clean_bulges.pop();
+            }
+        }
+    }
+    (clean_pts, clean_bulges)
+}
+
 pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Vec<SegmentGeometry> {
-    if points.len() < 2 {
+    let (clean_pts, clean_bulges) = dedup_polyline_points(points, bulges, closed);
+    if clean_pts.len() < 2 {
         return Vec::new();
     }
-    let vertices: Vec<survey::Vertex> = points
+    let vertices: Vec<survey::Vertex> = clean_pts
         .iter()
         .enumerate()
         .map(|(i, p)| survey::Vertex {
             x: p[0],
             y: p[1],
-            bulge: bulges.get(i).copied().unwrap_or(0.0),
+            bulge: clean_bulges[i],
         })
         .collect();
     let area = if closed && vertices.len() >= 3 {
@@ -350,30 +410,31 @@ pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Ve
     };
     let ccw = area >= 0.0;
 
-    let count = points.len();
+    let count = clean_pts.len();
     let seg_count = if closed { count } else { count - 1 };
     let mut segments = Vec::with_capacity(seg_count);
     for i in 0..seg_count {
         let next = (i + 1) % count;
-        let a = points[i];
-        let b = points[next];
+        let a = clean_pts[i];
+        let b = clean_pts[next];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let chord = dx.hypot(dy);
         if chord <= 1.0e-9 {
             continue;
         }
-        let bulge = bulges.get(i).copied().unwrap_or(0.0);
-        let arc_length = if bulge.abs() > 1.0e-12 {
+        let bulge = clean_bulges[i];
+        let (arc_length, radius) = if bulge.abs() > 1.0e-12 {
             let theta = 4.0 * bulge.abs().atan();
             let sin_half = (theta / 2.0).sin().abs();
             if sin_half > 1.0e-12 {
-                (chord / (2.0 * sin_half)) * theta
+                let r = chord / (2.0 * sin_half);
+                (r * theta, Some(r))
             } else {
-                chord
+                (chord, None)
             }
         } else {
-            chord
+            (chord, None)
         };
         // Arc sagitta along right perpendicular (dy, -dx) weighted by bulge
         let mid_x = (a[0] + b[0]) * 0.5 + 0.5 * bulge * dy;
@@ -394,6 +455,7 @@ pub fn extract_segments(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> Ve
             bulge,
             chord_length: chord,
             arc_length,
+            radius,
             dx,
             dy,
             midpoint: [mid_x, mid_y, a[2]],
@@ -500,7 +562,11 @@ pub fn build_segment_tag_entities(
 
         let bearing = seg.format_direction(angle_unit, BearingFormat::Spaced);
         let dist = format!("{:.decimals$}{suffix}", seg.display_distance());
-        let label = format!("{bearing}\\P{dist}");
+        let label = if let Some(radius) = seg.radius {
+            format!("{bearing}\\PL={dist}  R={radius:.decimals$}{suffix}")
+        } else {
+            format!("{bearing}\\P{dist}")
+        };
         let (rotation, attachment) = readable_label_orientation(seg.tangent_angle, [nx, ny]);
         let pos = Vector3::new(
             seg.midpoint[0] + nx * text_gap,
@@ -525,19 +591,21 @@ pub fn build_segment_tag_entities(
 pub fn build_vertex_station_labels(
     owner: Handle,
     points: &[[f64; 3]],
+    bulges: &[f64],
     closed: bool,
     segments: &[SegmentGeometry],
     layer: &str,
     text_height: f64,
 ) -> Vec<EntityType> {
-    if points.len() < 2 {
+    let (clean_pts, _) = dedup_polyline_points(points, bulges, closed);
+    if clean_pts.len() < 2 {
         return Vec::new();
     }
-    let count = points.len();
+    let count = clean_pts.len();
     let mut entities = Vec::with_capacity(count);
     let offset = text_height * 0.9;
 
-    for i in 0..count {
+    for (i, pt) in clean_pts.iter().enumerate() {
         let prev_normal = if i > 0 {
             segments.get(i - 1).map(|s| s.outward_normal)
         } else if closed {
@@ -545,11 +613,7 @@ pub fn build_vertex_station_labels(
         } else {
             None
         };
-        let next_normal = if i < segments.len() {
-            Some(segments[i].outward_normal)
-        } else {
-            None
-        };
+        let next_normal = segments.get(i).map(|s| s.outward_normal);
         let dir = match (prev_normal, next_normal) {
             (Some(a), Some(b)) => {
                 let sx = a[0] + b[0];
@@ -565,22 +629,24 @@ pub fn build_vertex_station_labels(
             (None, Some(b)) => b,
             (None, None) => [1.0, 1.0],
         };
-        let mut label = Text::with_value(
+        let mut label = MText::with_value(
             &(i + 1).to_string(),
             Vector3::new(
-                points[i][0] + dir[0] * offset,
-                points[i][1] + dir[1] * offset,
-                points[i][2],
+                pt[0] + dir[0] * offset,
+                pt[1] + dir[1] * offset,
+                pt[2],
             ),
         )
         .with_height(text_height * 0.9);
         label.common.layer = layer.to_string();
         label.common.linetype = "Continuous".to_string();
+        label.attachment_point = AttachmentPoint::MiddleCenter;
+        label.rectangle_width = 0.0;
         label
             .common
             .extended_data
             .upsert_record(annotation_record(TAG_KIND_STATION, owner));
-        entities.push(EntityType::Text(label));
+        entities.push(EntityType::MText(Box::new(label)));
     }
     entities
 }
@@ -619,7 +685,7 @@ pub fn table_layout_metrics(
     let mut max_bearing_chars = table_direction_header(angle_unit).chars().count();
     for seg in segments {
         max_station_chars = max_station_chars.max(seg.station.chars().count());
-        let d = format!("{:.decimals$}", seg.display_distance());
+        let d = seg.format_distance_cell(decimals);
         max_dist_chars = max_dist_chars.max(d.chars().count());
         let b = seg.format_direction(angle_unit, bearing_fmt);
         max_bearing_chars = max_bearing_chars.max(b.chars().count());
@@ -679,6 +745,17 @@ pub fn table_preview_wires(
             [x0 + total_w, y_acc, z],
             None,
         ));
+    }
+    if let Some(&title_h) = row_heights.first() {
+        let mut x_acc = x0;
+        for w in col_widths.iter().take(col_widths.len().saturating_sub(1)) {
+            x_acc += *w;
+            wires.push(PreviewWire::line(
+                [x_acc, y0 - title_h, z],
+                [x_acc, y0 - total_h, z],
+                None,
+            ));
+        }
     }
     wires
 }
@@ -837,7 +914,7 @@ pub fn build_bearings_table(
             &mut table,
             row_idx,
             1,
-            &format!("{:.decimals$}", seg.display_distance()),
+            &seg.format_distance_cell(decimals),
             text_height,
             CellAlignment::MiddleRight,
             margin,

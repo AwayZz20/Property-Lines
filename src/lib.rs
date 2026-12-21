@@ -10,7 +10,7 @@ use drafting::{
 };
 use ocs_plugin_api::dialog::{
     DialogActionResponse, DialogControl, DialogDef, DialogEvent, DialogResponse, DialogRow,
-    DialogValue,
+    DialogValue, TableColumnKind, TextStyle,
 };
 use ocs_plugin_api::host::acadrust::LwPolyline;
 use ocs_plugin_api::host::{
@@ -181,6 +181,7 @@ struct PendingNorthApply {
     insertion: [f64; 3],
     scale: f64,
     rotation_deg: f64,
+    angle_unit: survey::AngleUnit,
 }
 
 #[derive(Default)]
@@ -321,6 +322,24 @@ impl BuiltinPlugin for PropertyLinesPlugin {
         }
         false
     }
+
+    fn on_double_click(
+        &mut self,
+        host: &mut dyn HostApi,
+        handle: Handle,
+        _point: [f64; 3],
+    ) -> bool {
+        let is_property_line = host
+            .document()
+            .get_entity(handle)
+            .and_then(|e| read_table(e.common().extended_data.get_record(XDATA_APP)))
+            .is_some();
+        if !is_property_line {
+            return false;
+        }
+        self.edit_handle(host, handle);
+        true
+    }
 }
 
 impl PropertyLinesPlugin {
@@ -390,9 +409,24 @@ impl PropertyLinesPlugin {
             }
         };
         let fallback_unit = self.current_angle_unit();
-        let csv = read_table(entity.common().extended_data.get_record(XDATA_APP)).unwrap_or_else(
-            || table_from_polyline_with_unit(&points, &bulges, was_closed, fallback_unit),
-        );
+        let saved_csv = read_table(entity.common().extended_data.get_record(XDATA_APP));
+        let csv = match saved_csv {
+            Some(ref saved) if xdata_matches_geometry(saved, &points, &bulges, was_closed) => {
+                saved.clone()
+            }
+            Some(ref saved) => {
+                let unit = if survey::csv_uses_gons(saved) {
+                    survey::AngleUnit::Gons
+                } else {
+                    survey::AngleUnit::DmsBearings
+                };
+                host.push_info(
+                    "Polyline geometry changed since last table edit; regenerated survey table from current geometry.",
+                );
+                table_from_polyline_with_unit(&points, &bulges, was_closed, unit)
+            }
+            None => table_from_polyline_with_unit(&points, &bulges, was_closed, fallback_unit),
+        };
         let (angle_unit, rows, close_polygon) = csv_to_dialog_rows_with_unit(&csv);
         if let Ok(mut slot) = self.pending_edit.lock() {
             *slot = None;
@@ -451,11 +485,17 @@ impl PropertyLinesPlugin {
         host.begin_undo_group("Edit Property Line Table");
         let updated_ok = host.update_entity(EntityType::LwPolyline(updated));
         if updated_ok {
-            host.write_record(pending.handle, record);
+            let xdata_ok = host.write_record(pending.handle, record);
             host.bump_geometry();
             host.set_dirty();
             host.push_info(&format_boundary_summary(&pending.boundary));
-            host.push_info("Geometry and parameter table updated.");
+            if xdata_ok {
+                host.push_info("Geometry and parameter table updated.");
+            } else {
+                host.push_error(
+                    "Geometry updated, but the parameter table XDATA could not be saved (table may exceed DWG 32 KB XDATA limit).",
+                );
+            }
         } else {
             host.push_error("Open CAD Studio could not update the selected polyline.");
         }
@@ -509,7 +549,11 @@ impl PropertyLinesPlugin {
         }
         host.start_interactive(Box::new(TagOptionsCommand {
             handle,
-            default_height,
+            text_height: default_height,
+            unit_suffix: "m".to_string(),
+            decimals: 2,
+            include_tick: true,
+            replace_existing: true,
             angle_unit: default_unit,
             error: None,
             active: true,
@@ -562,9 +606,7 @@ impl PropertyLinesPlugin {
                 drafting::cleanup_kinds_for_tags(),
             );
         }
-        for ann in new_entities {
-            host.add_entity(ann);
-        }
+        host.add_entities(new_entities);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -622,7 +664,6 @@ impl PropertyLinesPlugin {
         host.start_interactive(Box::new(ScheduleTableCommand {
             handle,
             segments,
-            default_height,
             error: None,
             stage: ScheduleTableStage::Dialog,
             title: "Rumbos y Distancias".to_string(),
@@ -631,6 +672,7 @@ impl PropertyLinesPlugin {
             compact_bearing: true,
             label_stations: true,
             angle_unit: default_unit,
+            cached_layout: None,
             pending_table: Arc::clone(&self.pending_table),
             shared_unit: Arc::clone(&self.angle_unit),
         }));
@@ -674,10 +716,11 @@ impl PropertyLinesPlugin {
             pending.angle_unit,
             None,
         );
-        let station_labels = if pending.label_stations {
+        let mut to_add = if pending.label_stations {
             drafting::build_vertex_station_labels(
                 pending.handle,
                 &points,
+                &bulges,
                 closed,
                 &segments,
                 &layer,
@@ -686,6 +729,7 @@ impl PropertyLinesPlugin {
         } else {
             Vec::new()
         };
+        to_add.push(EntityType::Table(Box::new(table)));
 
         host.begin_undo_group("Insert Property Line Data Table");
         if pending.label_stations {
@@ -694,11 +738,8 @@ impl PropertyLinesPlugin {
                 pending.handle,
                 drafting::cleanup_kinds_for_stations(),
             );
-            for label in station_labels {
-                host.add_entity(label);
-            }
         }
-        host.add_entity(EntityType::Table(Box::new(table)));
+        host.add_entities(to_add);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -767,7 +808,9 @@ impl PropertyLinesPlugin {
             unit: "m²".to_string(),
             text_height: default_height,
             decimals: 2,
+            auto_center: false,
             replace_existing: true,
+            cached_text: String::new(),
             error: None,
             pending_area: Arc::clone(&self.pending_area),
         }));
@@ -838,9 +881,11 @@ impl PropertyLinesPlugin {
             return;
         };
         let layer = ensure_property_line_layer(host);
+        host.begin_undo_group("Insert Property Line North Arrow");
         let block_name = match drafting::ensure_north_arrow_block(host) {
             Ok(name) => name,
             Err(err) => {
+                host.end_undo_group();
                 host.push_error(&err);
                 return;
             }
@@ -851,14 +896,20 @@ impl PropertyLinesPlugin {
             pending.scale,
             pending.rotation_deg,
         );
-        host.begin_undo_group("Insert Property Line North Arrow");
         host.add_entity(insert);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
+        let rot_text = match pending.angle_unit {
+            survey::AngleUnit::DmsBearings => format!("{:.1}°", pending.rotation_deg),
+            survey::AngleUnit::Gons => {
+                let gons = pending.rotation_deg * (400.0 / 360.0);
+                format!("{gons:.4} gon ({:.1}°)", pending.rotation_deg)
+            }
+        };
         host.push_info(&format!(
-            "Inserted North arrow block '{block_name}' on layer '{layer}' (scale {:.2}, rotation {:.1}°).",
-            pending.scale, pending.rotation_deg
+            "Inserted North arrow block '{block_name}' on layer '{layer}' (scale {:.2}, rotation {rot_text}).",
+            pending.scale
         ));
     }
 }
@@ -879,6 +930,52 @@ fn extract_angle_unit(
     }
 }
 
+fn xdata_matches_geometry(
+    csv: &str,
+    points: &[[f64; 3]],
+    bulges: &[f64],
+    closed: bool,
+) -> bool {
+    let Ok(expected) = survey::from_csv(csv) else {
+        return false;
+    };
+    if expected.closed != closed {
+        return false;
+    }
+    let (clean_pts, clean_bulges) = drafting::dedup_polyline_points(points, bulges, closed);
+    if expected.vertices.len() != clean_pts.len() || clean_pts.is_empty() {
+        return false;
+    }
+    let origin = clean_pts[0];
+    let mut perimeter = 0.0_f64;
+    let seg_count = if closed { clean_pts.len() } else { clean_pts.len() - 1 };
+    for i in 0..seg_count {
+        let next = (i + 1) % clean_pts.len();
+        perimeter += (clean_pts[next][0] - clean_pts[i][0])
+            .hypot(clean_pts[next][1] - clean_pts[i][1]);
+    }
+    // Absorbs 4-decimal GONS / 0.01" DMS rounding while catching real grip edits,
+    // rotations, or scales (and allowing pure translations via relative origin).
+    let pos_tol = 1.0e-4 * perimeter.max(1.0) + 1.0e-3;
+    let last_idx = clean_pts.len() - 1;
+    for (i, (v, (pt, &b))) in expected
+        .vertices
+        .iter()
+        .zip(clean_pts.iter().zip(clean_bulges.iter()))
+        .enumerate()
+    {
+        let dx = (pt[0] - origin[0]) - v.x;
+        let dy = (pt[1] - origin[1]) - v.y;
+        if dx.hypot(dy) > pos_tol {
+            return false;
+        }
+        if (closed || i < last_idx) && (b - v.bulge).abs() > 1.0e-3 {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 fn table_from_polyline(points: &[[f64; 3]], bulges: &[f64], closed: bool) -> String {
     table_from_polyline_with_unit(points, bulges, closed, survey::AngleUnit::DmsBearings)
@@ -894,16 +991,20 @@ fn table_from_polyline_with_unit(
         survey::AngleUnit::DmsBearings => TABLE_HEADER,
         survey::AngleUnit::Gons => GONS_TABLE_HEADER,
     });
-    let segment_count = if closed { points.len() } else { points.len() - 1 };
+    let (clean_pts, clean_bulges) = drafting::dedup_polyline_points(points, bulges, closed);
+    if clean_pts.len() < 2 {
+        return csv;
+    }
+    let segment_count = if closed { clean_pts.len() } else { clean_pts.len() - 1 };
     for index in 0..segment_count {
-        let next = (index + 1) % points.len();
-        let dx = points[next][0] - points[index][0];
-        let dy = points[next][1] - points[index][1];
+        let next = (index + 1) % clean_pts.len();
+        let dx = clean_pts[next][0] - clean_pts[index][0];
+        let dy = clean_pts[next][1] - clean_pts[index][1];
         let chord = dx.hypot(dy);
         if chord <= 1.0e-9 {
             continue;
         }
-        let bulge = bulges.get(index).copied().unwrap_or(0.0);
+        let bulge = clean_bulges[index];
         let (kind, radius, side) = if bulge.abs() > 1.0e-12 {
             let included = 4.0 * bulge.abs().atan();
             let radius = chord / (2.0 * (included / 2.0).sin());
@@ -1071,6 +1172,8 @@ fn convert_dialog_rows(
                     let lr = normalize_lr_cell(cell(8));
                     let blank = distance.is_empty()
                         && radius.is_empty()
+                        && (ns_raw.is_empty() || ns_raw.eq_ignore_ascii_case("N"))
+                        && (ew_raw.is_empty() || ew_raw.eq_ignore_ascii_case("E"))
                         && (deg_raw.is_empty() || deg_raw == "0")
                         && (min_raw.is_empty() || min_raw == "0")
                         && (sec_raw.is_empty() || sec_raw == "0");
@@ -1461,12 +1564,13 @@ fn build_table_dialog(
         .submit_label("Accept")
         .cancel_label("Cancel");
     if let Some(err) = error {
-        dialog = dialog.with_row(DialogRow::single(DialogControl::InfoText {
+        dialog = dialog.with_row(DialogRow::single(DialogControl::StyledText {
             text: format!("Invalid input: {err}"),
+            style: TextStyle::Danger,
             align_h: None,
         }));
     }
-    let (headers, help_text) = match angle_unit {
+    let (headers, columns, col_widths, help_text) = match angle_unit {
         survey::AngleUnit::DmsBearings => (
             vec![
                 "Distance".to_string(),
@@ -1479,7 +1583,27 @@ fn build_table_dialog(
                 "Radius".to_string(),
                 "L/R".to_string(),
             ],
-            "Bearings: DMS 0°–90° from true North (+Y) toward E/W (O = W). Type: Line or Arc (enter Radius and R/L; empty cells default to N, 0° 0' 0\", E, Line, R).",
+            vec![
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["N".to_string(), "S".to_string()],
+                },
+                TableColumnKind::Text,
+                TableColumnKind::Text,
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["E".to_string(), "W".to_string()],
+                },
+                TableColumnKind::Choice {
+                    options: vec!["Line".to_string(), "Arc".to_string()],
+                },
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["R".to_string(), "L".to_string()],
+                },
+            ],
+            vec![3, 2, 2, 2, 2, 2, 2, 3, 2],
+            "Bearings: DMS 0°–90° from true North (+Y) toward E/W (O = W). Type: Line or Arc (enter Radius and R/L; right-click any cell to fill its column).",
         ),
         survey::AngleUnit::Gons => (
             vec![
@@ -1489,7 +1613,19 @@ fn build_table_dialog(
                 "Radius".to_string(),
                 "L/R".to_string(),
             ],
-            "Angles: GONS 0.0000–400.0000 clockwise from true North (+Y; 100.0000 = E, 200.0000 = S, 300.0000 = W). Type: Line or Arc (enter Radius and R/L).",
+            vec![
+                TableColumnKind::Text,
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["Line".to_string(), "Arc".to_string()],
+                },
+                TableColumnKind::Text,
+                TableColumnKind::Choice {
+                    options: vec!["R".to_string(), "L".to_string()],
+                },
+            ],
+            vec![3, 4, 2, 3, 2],
+            "Angles: GONS 0.0000–400.0000 clockwise from true North (+Y; 100.0000 = E, 200.0000 = S, 300.0000 = W). Type: Line or Arc (enter Radius and R/L; right-click any cell to fill its column).",
         ),
     };
     dialog = dialog
@@ -1499,14 +1635,16 @@ fn build_table_dialog(
             options: survey::AngleUnit::dialog_options(),
             default_index: angle_unit.choice_index(),
         }))
-        .with_row(DialogRow::single(DialogControl::Table {
+        .with_row(DialogRow::single(DialogControl::TypedTable {
             id: DIALOG_TABLE_ID.to_string(),
             label: Some("Survey Segments".to_string()),
             headers,
             rows: rows.to_vec(),
             allow_add: true,
             allow_delete: true,
+            columns,
         }))
+        .column_widths(DIALOG_TABLE_ID, col_widths)
         .with_row(DialogRow::single(DialogControl::Checkbox {
             id: DIALOG_CLOSE_ID.to_string(),
             label: "Add a final segment to close the polygon".to_string(),
@@ -1528,6 +1666,20 @@ fn handle_table_dialog_action(
     title: &str,
     error: Option<&str>,
 ) -> DialogActionResponse {
+    if event.control_id == DIALOG_TABLE_ID && event.action == "add_row" {
+        let (mut live_rows, live_close) =
+            extract_dialog_table_and_close(&event.current_values, rows, *close_polygon);
+        *close_polygon = live_close;
+        if let Some(last) = live_rows.last_mut() {
+            if last.iter().all(|c| c.trim().is_empty()) {
+                *last = starter_dialog_row_for_unit(*angle_unit);
+            }
+        }
+        *rows = live_rows.clone();
+        let mut updates = HashMap::new();
+        updates.insert(DIALOG_TABLE_ID.to_string(), DialogValue::Table(live_rows));
+        return DialogActionResponse::UpdateValues(updates);
+    }
     if event.control_id != DIALOG_ANGLE_UNIT_ID {
         return DialogActionResponse::None;
     }
@@ -2008,6 +2160,24 @@ impl InteractiveCommand for ChooseCreationModeCommand {
             CreationModeState::Done => CommandStep::Done,
         }
     }
+
+    fn on_undo_step(&mut self) -> Option<CommandStep> {
+        match &mut self.state {
+            CreationModeState::Table(cmd) => cmd.on_undo_step(),
+            CreationModeState::Sketch(cmd) => cmd.on_undo_step(),
+            CreationModeState::Rectangle(cmd) => cmd.on_undo_step(),
+            CreationModeState::Choosing | CreationModeState::Done => None,
+        }
+    }
+
+    fn drafting_base(&self) -> Option<[f64; 3]> {
+        match &self.state {
+            CreationModeState::Table(cmd) => cmd.drafting_base(),
+            CreationModeState::Sketch(cmd) => cmd.drafting_base(),
+            CreationModeState::Rectangle(cmd) => cmd.drafting_base(),
+            CreationModeState::Choosing | CreationModeState::Done => None,
+        }
+    }
 }
 
 struct SketchBoundary {
@@ -2139,6 +2309,19 @@ impl InteractiveCommand for SketchBoundary {
             CommandStep::Cancel
         }
     }
+
+    fn on_undo_step(&mut self) -> Option<CommandStep> {
+        if self.vertices.pop().is_some() {
+            self.cursor = None;
+            Some(CommandStep::NeedPoint)
+        } else {
+            None
+        }
+    }
+
+    fn drafting_base(&self) -> Option<[f64; 3]> {
+        self.vertices.last().copied()
+    }
 }
 
 struct SketchRectBoundary {
@@ -2221,6 +2404,19 @@ impl InteractiveCommand for SketchRectBoundary {
         let polyline = make_property_polyline(corners[0], &boundary, &self.layer, &csv);
         CommandStep::CommitAndEnd(EntityType::LwPolyline(polyline))
     }
+
+    fn on_undo_step(&mut self) -> Option<CommandStep> {
+        if self.first.take().is_some() {
+            self.cursor = None;
+            Some(CommandStep::NeedPoint)
+        } else {
+            None
+        }
+    }
+
+    fn drafting_base(&self) -> Option<[f64; 3]> {
+        self.first
+    }
 }
 
 struct PickSingleBoundaryCommand {
@@ -2266,7 +2462,11 @@ impl InteractiveCommand for PickSingleBoundaryCommand {
 
 struct TagOptionsCommand {
     handle: Handle,
-    default_height: f64,
+    text_height: f64,
+    unit_suffix: String,
+    decimals: usize,
+    include_tick: bool,
+    replace_existing: bool,
     angle_unit: survey::AngleUnit,
     error: Option<String>,
     active: bool,
@@ -2288,8 +2488,9 @@ impl InteractiveCommand for TagOptionsCommand {
             .submit_label("Apply Tags")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
-            dialog = dialog.with_control(DialogControl::InfoText {
+            dialog = dialog.with_control(DialogControl::StyledText {
                 text: format!("Invalid option: {err}"),
+                style: TextStyle::Danger,
                 align_h: None,
             });
         }
@@ -2304,7 +2505,7 @@ impl InteractiveCommand for TagOptionsCommand {
                 DialogControl::Number {
                     id: "height".to_string(),
                     label: "Text height".to_string(),
-                    default: self.default_height,
+                    default: self.text_height,
                     min: Some(0.01),
                     max: Some(1000.0),
                     step: Some(0.1),
@@ -2312,12 +2513,12 @@ impl InteractiveCommand for TagOptionsCommand {
                 DialogControl::Text {
                     id: "unit".to_string(),
                     label: "Distance unit".to_string(),
-                    default: "m".to_string(),
+                    default: self.unit_suffix.clone(),
                 },
                 DialogControl::Number {
                     id: "decimals".to_string(),
                     label: "Decimals".to_string(),
-                    default: 2.0,
+                    default: self.decimals as f64,
                     min: Some(0.0),
                     max: Some(6.0),
                     step: Some(1.0),
@@ -2326,12 +2527,12 @@ impl InteractiveCommand for TagOptionsCommand {
             .with_control(DialogControl::Checkbox {
                 id: "tick".to_string(),
                 label: "Draw midpoint perpendicular tick line".to_string(),
-                default: true,
+                default: self.include_tick,
             })
             .with_control(DialogControl::Checkbox {
                 id: "replace".to_string(),
                 label: "Replace existing segment tags on this boundary".to_string(),
-                default: true,
+                default: self.replace_existing,
             });
         Some(dialog)
     }
@@ -2343,6 +2544,22 @@ impl InteractiveCommand for TagOptionsCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                self.decimals = match values.get("decimals") {
+                    Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
+                        (*v as usize).min(6)
+                    }
+                    _ => self.decimals,
+                };
+                if let Some(DialogValue::Text(s)) = values.get("unit") {
+                    self.unit_suffix = s.trim().to_string();
+                }
+                self.include_tick =
+                    matches!(values.get("tick"), Some(DialogValue::Bool(true)) | None);
+                self.replace_existing =
+                    matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
+                self.angle_unit = extract_angle_unit(&values, self.angle_unit);
+                set_shared_angle_unit(&self.shared_unit, self.angle_unit);
+
                 let height = match values.get("height") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
                     _ => {
@@ -2350,34 +2567,19 @@ impl InteractiveCommand for TagOptionsCommand {
                         return CommandStep::NeedPoint;
                     }
                 };
-                let decimals = match values.get("decimals") {
-                    Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
-                        (*v as usize).min(6)
-                    }
-                    _ => 2,
-                };
-                let unit_suffix = match values.get("unit") {
-                    Some(DialogValue::Text(s)) => s.trim().to_string(),
-                    _ => "m".to_string(),
-                };
-                let include_tick = matches!(values.get("tick"), Some(DialogValue::Bool(true)) | None);
-                let replace_existing =
-                    matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
-                let angle_unit = extract_angle_unit(&values, self.angle_unit);
-                self.angle_unit = angle_unit;
-                set_shared_angle_unit(&self.shared_unit, angle_unit);
+                self.text_height = height;
 
                 self.error = None;
                 self.active = false;
                 if let Ok(mut slot) = self.pending_tag.lock() {
                     *slot = Some(PendingTagApply {
                         handle: self.handle,
-                        text_height: height,
-                        decimals,
-                        unit_suffix,
-                        include_tick,
-                        replace_existing,
-                        angle_unit,
+                        text_height: self.text_height,
+                        decimals: self.decimals,
+                        unit_suffix: self.unit_suffix.clone(),
+                        include_tick: self.include_tick,
+                        replace_existing: self.replace_existing,
+                        angle_unit: self.angle_unit,
                     });
                 }
                 CommandStep::Dispatch("PL_APPLY_TAG".to_string())
@@ -2400,7 +2602,6 @@ enum ScheduleTableStage {
 struct ScheduleTableCommand {
     handle: Handle,
     segments: Vec<drafting::SegmentGeometry>,
-    default_height: f64,
     error: Option<String>,
     stage: ScheduleTableStage,
     title: String,
@@ -2409,6 +2610,7 @@ struct ScheduleTableCommand {
     compact_bearing: bool,
     label_stations: bool,
     angle_unit: survey::AngleUnit,
+    cached_layout: Option<(Vec<f64>, Vec<f64>)>,
     pending_table: Arc<Mutex<Option<PendingTableApply>>>,
     shared_unit: Arc<Mutex<survey::AngleUnit>>,
 }
@@ -2437,8 +2639,9 @@ impl InteractiveCommand for ScheduleTableCommand {
             .submit_label("Place Table")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
-            dialog = dialog.with_control(DialogControl::InfoText {
+            dialog = dialog.with_control(DialogControl::StyledText {
                 text: format!("Invalid option: {err}"),
+                style: TextStyle::Danger,
                 align_h: None,
             });
         }
@@ -2458,7 +2661,7 @@ impl InteractiveCommand for ScheduleTableCommand {
                 DialogControl::Number {
                     id: "height".to_string(),
                     label: "Text height".to_string(),
-                    default: self.default_height,
+                    default: self.text_height,
                     min: Some(0.01),
                     max: Some(1000.0),
                     step: Some(0.1),
@@ -2466,7 +2669,7 @@ impl InteractiveCommand for ScheduleTableCommand {
                 DialogControl::Number {
                     id: "decimals".to_string(),
                     label: "Distance decimals".to_string(),
-                    default: 2.0,
+                    default: self.decimals as f64,
                     min: Some(0.0),
                     max: Some(6.0),
                     step: Some(1.0),
@@ -2475,12 +2678,12 @@ impl InteractiveCommand for ScheduleTableCommand {
             .with_control(DialogControl::Checkbox {
                 id: "compact".to_string(),
                 label: "Compact format (e.g. S68°49'18\"E / 125.4321g)".to_string(),
-                default: true,
+                default: self.compact_bearing,
             })
             .with_control(DialogControl::Checkbox {
                 id: "stations".to_string(),
                 label: "Label corner stations (1, 2, 3...) on drawing".to_string(),
-                default: true,
+                default: self.label_stations,
             });
         Some(dialog)
     }
@@ -2492,19 +2695,11 @@ impl InteractiveCommand for ScheduleTableCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
-                let height = match values.get("height") {
-                    Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
-                    _ => {
-                        self.error = Some("Text height must be positive.".to_string());
-                        return CommandStep::NeedPoint;
-                    }
-                };
-                self.text_height = height;
                 self.decimals = match values.get("decimals") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
                         (*v as usize).min(6)
                     }
-                    _ => 2,
+                    _ => self.decimals,
                 };
                 if let Some(DialogValue::Text(t)) = values.get("title") {
                     let trimmed = t.trim();
@@ -2518,6 +2713,23 @@ impl InteractiveCommand for ScheduleTableCommand {
                     matches!(values.get("stations"), Some(DialogValue::Bool(true)) | None);
                 self.angle_unit = extract_angle_unit(&values, self.angle_unit);
                 set_shared_angle_unit(&self.shared_unit, self.angle_unit);
+
+                let height = match values.get("height") {
+                    Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
+                    _ => {
+                        self.error = Some("Text height must be positive.".to_string());
+                        return CommandStep::NeedPoint;
+                    }
+                };
+                self.text_height = height;
+                self.cached_layout = Some(drafting::table_layout_metrics(
+                    &self.segments,
+                    &self.title,
+                    self.text_height,
+                    self.decimals,
+                    self.compact_bearing,
+                    self.angle_unit,
+                ));
                 self.error = None;
                 self.stage = ScheduleTableStage::PlacePoint;
                 CommandStep::NeedPoint
@@ -2529,15 +2741,17 @@ impl InteractiveCommand for ScheduleTableCommand {
         if self.stage != ScheduleTableStage::PlacePoint || !point.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        let (col_widths, row_heights) = drafting::table_layout_metrics(
-            &self.segments,
-            &self.title,
-            self.text_height,
-            self.decimals,
-            self.compact_bearing,
-            self.angle_unit,
-        );
-        drafting::table_preview_wires(point, &col_widths, &row_heights)
+        let (col_widths, row_heights) = self.cached_layout.get_or_insert_with(|| {
+            drafting::table_layout_metrics(
+                &self.segments,
+                &self.title,
+                self.text_height,
+                self.decimals,
+                self.compact_bearing,
+                self.angle_unit,
+            )
+        });
+        drafting::table_preview_wires(point, col_widths, row_heights)
     }
 
     fn on_point(&mut self, point: [f64; 3]) -> CommandStep {
@@ -2577,7 +2791,9 @@ struct AreaOptionsCommand {
     unit: String,
     text_height: f64,
     decimals: usize,
+    auto_center: bool,
     replace_existing: bool,
+    cached_text: String,
     error: Option<String>,
     pending_area: Arc<Mutex<Option<PendingAreaApply>>>,
 }
@@ -2588,11 +2804,16 @@ impl AreaOptionsCommand {
     }
 
     fn queue_apply(&self, insertion: [f64; 3]) {
+        let text = if self.cached_text.is_empty() {
+            self.formatted_text()
+        } else {
+            self.cached_text.clone()
+        };
         if let Ok(mut slot) = self.pending_area.lock() {
             *slot = Some(PendingAreaApply {
                 handle: self.handle,
                 insertion,
-                text: self.formatted_text(),
+                text,
                 text_height: self.text_height,
                 replace_existing: self.replace_existing,
             });
@@ -2620,17 +2841,19 @@ impl InteractiveCommand for AreaOptionsCommand {
             .submit_label("Place Label")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
-            dialog = dialog.with_control(DialogControl::InfoText {
+            dialog = dialog.with_control(DialogControl::StyledText {
                 text: format!("Invalid option: {err}"),
+                style: TextStyle::Danger,
                 align_h: None,
             });
         }
         dialog = dialog
-            .with_control(DialogControl::InfoText {
+            .with_control(DialogControl::StyledText {
                 text: format!(
                     "Calculated parcel area: {}",
                     drafting::format_parcel_area(self.area_m2, 2, "", "m²")
                 ),
+                style: TextStyle::Strong,
                 align_h: None,
             })
             .with_row(DialogRow::new(vec![
@@ -2666,7 +2889,7 @@ impl InteractiveCommand for AreaOptionsCommand {
             .with_control(DialogControl::Checkbox {
                 id: "center".to_string(),
                 label: "Place automatically at parcel center".to_string(),
-                default: false,
+                default: self.auto_center,
             })
             .with_control(DialogControl::Checkbox {
                 id: "replace".to_string(),
@@ -2683,6 +2906,22 @@ impl InteractiveCommand for AreaOptionsCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                self.decimals = match values.get("decimals") {
+                    Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
+                        (*v as usize).min(6)
+                    }
+                    _ => self.decimals,
+                };
+                if let Some(DialogValue::Text(p)) = values.get("prefix") {
+                    self.prefix = p.trim().to_string();
+                }
+                if let Some(DialogValue::Text(u)) = values.get("unit") {
+                    self.unit = u.trim().to_string();
+                }
+                self.auto_center = matches!(values.get("center"), Some(DialogValue::Bool(true)));
+                self.replace_existing =
+                    matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
+
                 let height = match values.get("height") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
                     _ => {
@@ -2691,23 +2930,9 @@ impl InteractiveCommand for AreaOptionsCommand {
                     }
                 };
                 self.text_height = height;
-                self.decimals = match values.get("decimals") {
-                    Some(DialogValue::Number(v)) if v.is_finite() && *v >= 0.0 => {
-                        (*v as usize).min(6)
-                    }
-                    _ => 2,
-                };
-                if let Some(DialogValue::Text(p)) = values.get("prefix") {
-                    self.prefix = p.trim().to_string();
-                }
-                if let Some(DialogValue::Text(u)) = values.get("unit") {
-                    self.unit = u.trim().to_string();
-                }
-                self.replace_existing =
-                    matches!(values.get("replace"), Some(DialogValue::Bool(true)) | None);
+                self.cached_text = self.formatted_text();
                 self.error = None;
-                let auto_center = matches!(values.get("center"), Some(DialogValue::Bool(true)));
-                if auto_center {
+                if self.auto_center {
                     self.stage = AreaStage::Done;
                     self.queue_apply(self.centroid);
                     CommandStep::Dispatch("PL_APPLY_AREA".to_string())
@@ -2723,8 +2948,10 @@ impl InteractiveCommand for AreaOptionsCommand {
         if self.stage != AreaStage::PlacePoint || !point.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        let text = self.formatted_text();
-        drafting::area_preview_wires(point, &text, self.text_height)
+        if self.cached_text.is_empty() {
+            self.cached_text = self.formatted_text();
+        }
+        drafting::area_preview_wires(point, &self.cached_text, self.text_height)
     }
 
     fn on_point(&mut self, point: [f64; 3]) -> CommandStep {
@@ -2788,8 +3015,9 @@ impl InteractiveCommand for NorthArrowCommand {
             .submit_label("Place North")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
-            dialog = dialog.with_control(DialogControl::InfoText {
+            dialog = dialog.with_control(DialogControl::StyledText {
                 text: format!("Invalid option: {err}"),
+                style: TextStyle::Danger,
                 align_h: None,
             });
         }
@@ -2871,6 +3099,17 @@ impl InteractiveCommand for NorthArrowCommand {
                 CommandStep::Cancel
             }
             DialogResponse::Submitted(values) => {
+                let unit = extract_angle_unit(&values, self.angle_unit);
+                self.angle_unit = unit;
+                set_shared_angle_unit(&self.shared_unit, unit);
+                if let Some(DialogValue::Number(r)) = values.get("rotation") {
+                    if r.is_finite() {
+                        self.rotation_deg = match unit {
+                            survey::AngleUnit::DmsBearings => *r,
+                            survey::AngleUnit::Gons => *r * (360.0 / 400.0),
+                        };
+                    }
+                }
                 let scale = match values.get("scale") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
                     _ => {
@@ -2878,7 +3117,7 @@ impl InteractiveCommand for NorthArrowCommand {
                         return CommandStep::NeedPoint;
                     }
                 };
-                let unit = extract_angle_unit(&values, self.angle_unit);
+                self.scale = scale;
                 let rotation_raw = match values.get("rotation") {
                     Some(DialogValue::Number(v)) if v.is_finite() => *v,
                     _ => {
@@ -2886,9 +3125,6 @@ impl InteractiveCommand for NorthArrowCommand {
                         return CommandStep::NeedPoint;
                     }
                 };
-                self.angle_unit = unit;
-                set_shared_angle_unit(&self.shared_unit, unit);
-                self.scale = scale;
                 self.rotation_deg = match unit {
                     survey::AngleUnit::DmsBearings => rotation_raw,
                     survey::AngleUnit::Gons => rotation_raw * (360.0 / 400.0),
@@ -2917,6 +3153,7 @@ impl InteractiveCommand for NorthArrowCommand {
                 insertion: point,
                 scale: self.scale,
                 rotation_deg: self.rotation_deg,
+                angle_unit: self.angle_unit,
             });
         }
         CommandStep::Dispatch("PL_APPLY_NORTH".to_string())
@@ -3388,7 +3625,11 @@ mod existing_polyline_tests {
         let pending_tag = Arc::new(Mutex::new(None));
         let mut tag_cmd = TagOptionsCommand {
             handle: Handle::new(10),
-            default_height: 0.5,
+            text_height: 0.5,
+            unit_suffix: "m".to_string(),
+            decimals: 2,
+            include_tick: true,
+            replace_existing: true,
             angle_unit: survey::AngleUnit::DmsBearings,
             error: None,
             active: true,
@@ -3420,7 +3661,9 @@ mod existing_polyline_tests {
             unit: "m²".to_string(),
             text_height: 0.7,
             decimals: 2,
+            auto_center: false,
             replace_existing: true,
+            cached_text: String::new(),
             error: None,
             pending_area: Arc::clone(&pending_area),
         };
@@ -3524,8 +3767,8 @@ mod existing_polyline_tests {
         let DialogActionResponse::ReplaceDialog(replaced) = action_resp else {
             panic!("expected ReplaceDialog on angle unit change");
         };
-        let DialogControl::Table { headers, rows, .. } = &replaced.rows[1].controls[0] else {
-            panic!("expected Table control");
+        let DialogControl::TypedTable { headers, rows, .. } = &replaced.rows[1].controls[0] else {
+            panic!("expected TypedTable control");
         };
         assert_eq!(headers, &vec!["Distance", "Gons (0-400)", "Type", "Radius", "L/R"]);
         assert_eq!(rows[0][1], "100.0000");
@@ -3635,5 +3878,206 @@ mod existing_polyline_tests {
         north_gons.on_point([0.0, 0.0, 0.0]);
         let queued = pending_north.lock().unwrap().take().unwrap();
         assert!((queued.rotation_deg - 90.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn xdata_geometry_sync_allows_move_and_detects_grip_or_rotation_edits() {
+        let csv = "Distance,N/S,Bearing,E/W,Type,Radius,L/R\n\
+                   20,N,90,E,Line,,\n\
+                   15,S,0,E,Line,,\n\
+                   20,S,90,W,Line,,\n\
+                   ,,,,Close,,\n";
+        let shifted_pts = [
+            [100.0, 200.0, 0.0],
+            [120.0, 200.0, 0.0],
+            [120.0, 185.0, 0.0],
+            [100.0, 185.0, 0.0],
+        ];
+        let bulges = [0.0; 4];
+        assert!(xdata_matches_geometry(csv, &shifted_pts, &bulges, true));
+
+        // Stretched corner must be detected as stale XDATA.
+        let mut stretched = shifted_pts;
+        stretched[1][0] = 125.0;
+        assert!(!xdata_matches_geometry(csv, &stretched, &bulges, true));
+
+        // Changed arc bulge must be detected as stale XDATA.
+        let arc_bulges = [0.2, 0.0, 0.0, 0.0];
+        assert!(!xdata_matches_geometry(csv, &shifted_pts, &arc_bulges, true));
+    }
+
+    #[test]
+    fn sketch_and_rect_support_mid_command_undo_and_drafting_base() {
+        let mut sketch = SketchBoundary::new(
+            "Property Line".to_string(),
+            survey::AngleUnit::DmsBearings,
+        );
+        assert_eq!(sketch.drafting_base(), None);
+        assert!(sketch.on_undo_step().is_none());
+
+        sketch.on_point([1.0, 2.0, 0.0]);
+        assert_eq!(sketch.drafting_base(), Some([1.0, 2.0, 0.0]));
+        sketch.on_point([11.0, 2.0, 0.0]);
+        assert_eq!(sketch.drafting_base(), Some([11.0, 2.0, 0.0]));
+
+        assert!(matches!(sketch.on_undo_step(), Some(CommandStep::NeedPoint)));
+        assert_eq!(sketch.drafting_base(), Some([1.0, 2.0, 0.0]));
+
+        let mut rect = SketchRectBoundary::new(
+            "Property Line".to_string(),
+            survey::AngleUnit::Gons,
+        );
+        assert_eq!(rect.drafting_base(), None);
+        rect.on_point([5.0, 6.0, 0.0]);
+        assert_eq!(rect.drafting_base(), Some([5.0, 6.0, 0.0]));
+        assert!(matches!(rect.on_undo_step(), Some(CommandStep::NeedPoint)));
+        assert_eq!(rect.drafting_base(), None);
+    }
+
+    #[test]
+    fn typed_table_add_row_fills_defaults_and_convert_preserves_south_without_distance() {
+        let shared_unit = Arc::new(Mutex::new(survey::AngleUnit::DmsBearings));
+        let mut place = new_place_boundary(
+            TABLE_HEADER,
+            "Property Line".to_string(),
+            Arc::clone(&shared_unit),
+        );
+        let mut cur_vals = HashMap::new();
+        cur_vals.insert(
+            DIALOG_TABLE_ID.to_string(),
+            DialogValue::Table(vec![
+                starter_dialog_row_for_unit(survey::AngleUnit::DmsBearings),
+                vec![String::new(); 9],
+            ]),
+        );
+        let resp = place.on_dialog_action(DialogEvent {
+            control_id: DIALOG_TABLE_ID.to_string(),
+            action: "add_row".to_string(),
+            value: None,
+            current_values: cur_vals,
+        });
+        let DialogActionResponse::UpdateValues(updates) = resp else {
+            panic!("expected UpdateValues on add_row");
+        };
+        let Some(DialogValue::Table(updated_rows)) = updates.get(DIALOG_TABLE_ID) else {
+            panic!("expected updated Table value");
+        };
+        assert_eq!(updated_rows.len(), 2);
+        assert_eq!(updated_rows[1][1], "N");
+        assert_eq!(updated_rows[1][5], "E");
+        assert_eq!(updated_rows[1][6], "Line");
+        assert_eq!(updated_rows[1][8], "R");
+
+        // Due South with empty distance must convert to 200.0000 gon, not 0.0000.
+        let south_rows = vec![vec![
+            "".into(), "S".into(), "0".into(), "0".into(), "0".into(), "E".into(), "Line".into(), "".into(), "R".into(),
+        ]];
+        let gons_rows = convert_dialog_rows(
+            &south_rows,
+            survey::AngleUnit::DmsBearings,
+            survey::AngleUnit::Gons,
+        );
+        assert_eq!(gons_rows[0][1], "200.0000");
+    }
+
+    #[test]
+    fn dedup_segments_station_labels_and_arc_radius_annotations() {
+        // Coincident duplicate vertex at start plus an arc on segment 1-2.
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [1.0e-12, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+        ];
+        let bulges = [0.0, 0.2679491924311227, 0.0, 0.0, 0.0]; // 60° arc (R = 10.0)
+        let segments = drafting::extract_segments(&pts, &bulges, true);
+        assert_eq!(segments.len(), 4);
+        assert_eq!(segments[0].station, "1-2");
+        assert_eq!(segments[3].station, "4-1");
+        assert!((segments[0].radius.unwrap() - 10.0).abs() < 1.0e-6);
+
+        let owner = Handle::new(77);
+        let stations = drafting::build_vertex_station_labels(
+            owner,
+            &pts,
+            &bulges,
+            true,
+            &segments,
+            "Property Line",
+            0.5,
+        );
+        assert_eq!(stations.len(), 4);
+        let EntityType::MText(first_station) = &stations[0] else {
+            panic!("expected centered MText station label");
+        };
+        assert_eq!(first_station.value, "1");
+        assert_eq!(first_station.attachment_point, AttachmentPoint::MiddleCenter);
+
+        let tags = drafting::build_segment_tag_entities(
+            owner,
+            &segments,
+            "Property Line",
+            0.5,
+            2,
+            "m",
+            false,
+            survey::AngleUnit::DmsBearings,
+        );
+        let EntityType::MText(arc_tag) = &tags[0] else {
+            panic!("expected MText tag for arc segment");
+        };
+        assert!(arc_tag.value.contains("R=10.00 m"), "arc tag was: {}", arc_tag.value);
+
+        let table = drafting::build_bearings_table(
+            Some(owner),
+            &segments,
+            "Rumbos y Distancias",
+            [20.0, 10.0, 0.0],
+            "Property Line",
+            0.5,
+            2,
+            true,
+            survey::AngleUnit::DmsBearings,
+            None,
+        );
+        assert!(
+            table.cell_text(2, 1).unwrap().contains("R=10.00"),
+            "arc distance cell was: {:?}",
+            table.cell_text(2, 1)
+        );
+    }
+
+    #[test]
+    fn options_dialogs_preserve_inputs_on_validation_error() {
+        let shared_unit = Arc::new(Mutex::new(survey::AngleUnit::DmsBearings));
+        let mut tag_cmd = TagOptionsCommand {
+            handle: Handle::new(10),
+            text_height: 0.5,
+            unit_suffix: "m".to_string(),
+            decimals: 2,
+            include_tick: true,
+            replace_existing: true,
+            angle_unit: survey::AngleUnit::DmsBearings,
+            error: None,
+            active: true,
+            pending_tag: Arc::new(Mutex::new(None)),
+            shared_unit,
+        };
+        let mut bad = HashMap::new();
+        bad.insert("height".to_string(), DialogValue::Number(0.0));
+        bad.insert("unit".to_string(), DialogValue::Text("ft".to_string()));
+        bad.insert("decimals".to_string(), DialogValue::Number(3.0));
+        bad.insert("tick".to_string(), DialogValue::Bool(false));
+        bad.insert("replace".to_string(), DialogValue::Bool(false));
+        assert!(matches!(
+            tag_cmd.on_dialog_response(DialogResponse::Submitted(bad)),
+            CommandStep::NeedPoint
+        ));
+        assert!(tag_cmd.error.is_some());
+        assert_eq!(tag_cmd.unit_suffix, "ft");
+        assert_eq!(tag_cmd.decimals, 3);
+        assert!(!tag_cmd.include_tick);
+        assert!(!tag_cmd.replace_existing);
     }
 }
