@@ -370,6 +370,69 @@ impl OutputLanguage {
         .any(|p| trimmed.eq_ignore_ascii_case(p))
     }
 
+    pub fn from_area_prefix_hint(prefix: &str) -> Self {
+        let trimmed = prefix.trim();
+        if trimmed.eq_ignore_ascii_case("Área:") {
+            Self::Spanish
+        } else if trimmed.eq_ignore_ascii_case("Surface :") || trimmed.eq_ignore_ascii_case("Surface:") {
+            Self::French
+        } else if trimmed.eq_ignore_ascii_case("Fläche:") {
+            Self::German
+        } else if trimmed.eq_ignore_ascii_case("Alan:") {
+            Self::Turkish
+        } else if trimmed.eq_ignore_ascii_case("Area:") {
+            match Self::from_host_env() {
+                Self::Italian => Self::Italian,
+                _ => Self::English,
+            }
+        } else {
+            Self::from_host_env()
+        }
+    }
+
+    pub fn perimeter_prefix(self) -> &'static str {
+        match self {
+            Self::English => "Perimeter:",
+            Self::Spanish => "Perímetro:",
+            Self::Portuguese => "Perímetro:",
+            Self::French => "Périmètre :",
+            Self::German => "Umfang:",
+            Self::Italian => "Perimetro:",
+            Self::Turkish => "Çevre:",
+        }
+    }
+
+    pub fn length_prefix(self) -> &'static str {
+        match self {
+            Self::English => "Length:",
+            Self::Spanish => "Longitud:",
+            Self::Portuguese => "Comprimento:",
+            Self::French => "Longueur :",
+            Self::German => "Länge:",
+            Self::Italian => "Lunghezza:",
+            Self::Turkish => "Uzunluk:",
+        }
+    }
+
+    pub fn project_north_short(self) -> &'static str {
+        match self {
+            Self::English => "P.N.",
+            Self::Spanish | Self::Portuguese | Self::French | Self::Italian => "N.P.",
+            Self::German => "P.N.",
+            Self::Turkish => "P.K.",
+        }
+    }
+
+    pub fn true_north_short(self) -> &'static str {
+        match self {
+            Self::English => "T.N.",
+            Self::Spanish | Self::Portuguese | Self::Italian => "N.R.",
+            Self::French => "N.V.",
+            Self::German => "R.N.",
+            Self::Turkish => "G.K.",
+        }
+    }
+
     pub fn setback_area_label(self, formatted_area: &str) -> String {
         match self {
             Self::English => format!("Buildable area: {formatted_area} m²"),
@@ -584,6 +647,80 @@ pub fn format_multi_unit_area(
         format!("{base}\\P({sec_num} {})", sec_unit.symbol())
     } else {
         format!("{base} ({sec_num} {})", sec_unit.symbol())
+    }
+}
+
+/// Visual symbol style for inserted CAD North arrows (`PL_NORTH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NorthStyle {
+    #[default]
+    Classic,
+    CompassRose,
+    Architectural,
+}
+
+impl NorthStyle {
+    pub fn choice_index(self) -> usize {
+        match self {
+            Self::Classic => 0,
+            Self::CompassRose => 1,
+            Self::Architectural => 2,
+        }
+    }
+
+    pub fn from_choice_index(index: usize) -> Self {
+        match index {
+            1 => Self::CompassRose,
+            2 => Self::Architectural,
+            _ => Self::Classic,
+        }
+    }
+
+    pub fn dialog_options() -> Vec<String> {
+        vec![
+            "Classic / Survey Arrow".to_string(),
+            "Compass Rose (4-Point)".to_string(),
+            "Architectural / Minimalist".to_string(),
+        ]
+    }
+
+    pub fn block_name(self) -> &'static str {
+        match self {
+            Self::Classic => "OCS_NORTH_ARROW",
+            Self::CompassRose => "OCS_NORTH_COMPASS",
+            Self::Architectural => "OCS_NORTH_ARCH",
+        }
+    }
+
+    pub fn label_name(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::CompassRose => "Compass Rose",
+            Self::Architectural => "Architectural",
+        }
+    }
+}
+
+/// Formats a perimeter / linear length line such as `"Perímetro: 574.73 ml"`.
+pub fn format_perimeter_line(
+    perimeter_m: f64,
+    decimals: usize,
+    prefix: &str,
+    unit_suffix: &str,
+    use_grouping: bool,
+) -> String {
+    let num = format_grouped_number(perimeter_m, decimals, use_grouping);
+    let unit = unit_suffix.trim();
+    let val = if unit.is_empty() {
+        num
+    } else {
+        format!("{num} {unit}")
+    };
+    let p = prefix.trim();
+    if p.is_empty() {
+        val
+    } else {
+        format!("{p} {val}")
     }
 }
 

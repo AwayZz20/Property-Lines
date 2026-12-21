@@ -11,7 +11,9 @@ use ocs_plugin_api::host::acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use ocs_plugin_api::host::acadrust::{Color, LineWeight, Vector2, Vector3};
 use ocs_plugin_api::host::{EntityType, Handle, HostApi, HostSettingValue, LayerConfig, PreviewWire, TableOperation};
 
-use crate::survey::{self, AngleUnit, AreaUnit, BearingFormat, Boundary, OutputLanguage};
+use crate::survey::{
+    self, AngleUnit, AreaUnit, BearingFormat, Boundary, NorthStyle, OutputLanguage,
+};
 
 pub const XDATA_APP: &str = "OPENCAD_PROPERTY_LINES";
 pub const XDATA_META_APP: &str = "OPENCAD_PROPERTY_LINES_META";
@@ -19,7 +21,6 @@ pub const PROPERTY_LINE_LINETYPE: &str = "PROPERTY_LINE";
 pub const DEFAULT_PROPERTY_LINE_LAYER: &str = "Property Line";
 pub const SETBACK_LINETYPE: &str = "PROPERTY_SETBACK";
 pub const DEFAULT_SETBACK_LAYER: &str = "Property Setback";
-pub const NORTH_BLOCK_NAME: &str = "OCS_NORTH_ARROW";
 
 const TAG_KIND_SEGMENT: &str = "tag";
 const TAG_KIND_STATION: &str = "station";
@@ -719,6 +720,30 @@ pub fn default_annotation_height(points: &[[f64; 3]]) -> f64 {
     (raw * 20.0).round() / 20.0
 }
 
+/// Computes a proportional North arrow scale factor from polygon points (~4.5% of diagonal,
+/// in 0.25 steps so small garden plots and large multi-hectare estates both look balanced).
+pub fn default_north_scale(points: &[[f64; 3]]) -> f64 {
+    if points.len() < 2 {
+        return 1.0;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    let diag = (max_x - min_x).hypot(max_y - min_y);
+    if !diag.is_finite() || diag <= 1.0e-6 {
+        return 1.0;
+    }
+    let raw = (diag * 0.045).clamp(0.5, 60.0);
+    ((raw * 4.0).round() / 4.0).max(0.5)
+}
+
 /// Computes a readable CAD text angle in `(-pi/2, pi/2]` and chooses whether the
 /// MText baseline sits bottom-center or top-center relative to the outward side.
 pub fn readable_label_orientation(
@@ -1346,6 +1371,10 @@ pub fn cleanup_kinds_for_setback() -> &'static [&'static str] {
     &[TAG_KIND_SETBACK]
 }
 
+pub fn cleanup_kinds_for_north() -> &'static [&'static str] {
+    &[TAG_KIND_NORTH]
+}
+
 pub fn parcel_centroid_with_bulges(points: &[[f64; 3]], bulges: &[f64]) -> Option<[f64; 3]> {
     survey::visual_interior_center(points, bulges)
 }
@@ -1445,121 +1474,287 @@ fn block_line(start: [f64; 2], end: [f64; 2]) -> EntityType {
     EntityType::Line(line)
 }
 
-pub fn ensure_north_arrow_block(host: &mut dyn HostApi) -> Result<String, String> {
-    if host.document().block_records.contains(NORTH_BLOCK_NAME) {
-        return Ok(NORTH_BLOCK_NAME.to_string());
+fn block_solid(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> EntityType {
+    let mut solid = Solid::triangle(
+        Vector3::new(a[0], a[1], 0.0),
+        Vector3::new(b[0], b[1], 0.0),
+        Vector3::new(c[0], c[1], 0.0),
+    );
+    solid.common.layer = "0".to_string();
+    solid.common.color = Color::ByBlock;
+    solid.common.linetype = "Continuous".to_string();
+    EntityType::Solid(solid)
+}
+
+fn block_circle(radius: f64) -> EntityType {
+    let mut circle = Circle::from_center_radius(Vector3::ZERO, radius);
+    circle.common.layer = "0".to_string();
+    circle.common.color = Color::ByBlock;
+    circle.common.linetype = "Continuous".to_string();
+    EntityType::Circle(circle)
+}
+
+fn block_mtext(pos: [f64; 2], value: &str, height: f64, align: AttachmentPoint) -> EntityType {
+    let mut label = MText::with_value(value, Vector3::new(pos[0], pos[1], 0.0)).with_height(height);
+    label.common.layer = "0".to_string();
+    label.common.color = Color::ByBlock;
+    label.common.linetype = "Continuous".to_string();
+    label.attachment_point = align;
+    label.rectangle_width = 0.0;
+    EntityType::MText(Box::new(label))
+}
+
+pub fn ensure_north_style_block(
+    host: &mut dyn HostApi,
+    style: NorthStyle,
+) -> Result<String, String> {
+    let block_name = style.block_name();
+    if host.document().block_records.contains(block_name) {
+        return Ok(block_name.to_string());
     }
 
-    let mut ring = Circle::from_center_radius(Vector3::ZERO, 0.72);
-    ring.common.layer = "0".to_string();
-    ring.common.color = Color::ByBlock;
-    ring.common.linetype = "Continuous".to_string();
-    let seed = host.add_entity(EntityType::Circle(ring));
+    let seed_radius = match style {
+        NorthStyle::Classic => 0.72,
+        NorthStyle::CompassRose => 0.78,
+        NorthStyle::Architectural => 0.68,
+    };
+    let seed = host.add_entity(block_circle(seed_radius));
     if seed.is_null() {
         return Err("Could not create seed geometry for the North block.".to_string());
     }
 
     host.table_operation(TableOperation::BlockCreate {
-        name: NORTH_BLOCK_NAME.to_string(),
+        name: block_name.to_string(),
         entities: vec![seed],
         base_point: [0.0, 0.0, 0.0],
         erase_originals: true,
-        description: Some("North arrow block (Norte) for property lines".to_string()),
+        description: Some(format!("North arrow block ({}) for property lines", style.label_name())),
     })
     .map_err(|err| format!("Could not create North block: {err}"))?;
 
-    let mut right_wing = Solid::triangle(
-        Vector3::new(0.0, 0.95, 0.0),
-        Vector3::new(0.38, -0.35, 0.0),
-        Vector3::new(0.0, -0.18, 0.0),
-    );
-    right_wing.common.layer = "0".to_string();
-    right_wing.common.color = Color::ByBlock;
-    right_wing.common.linetype = "Continuous".to_string();
-
-    let mut north_label = MText::with_value("N", Vector3::new(0.0, 1.12, 0.0)).with_height(0.42);
-    north_label.common.layer = "0".to_string();
-    north_label.common.color = Color::ByBlock;
-    north_label.common.linetype = "Continuous".to_string();
-    north_label.attachment_point = AttachmentPoint::BottomCenter;
-    north_label.rectangle_width = 0.0;
-
-    let extras = [
-        EntityType::Solid(right_wing),
-        block_line([0.0, 0.95], [-0.38, -0.35]),
-        block_line([-0.38, -0.35], [0.0, -0.18]),
-        block_line([0.0, 0.95], [0.0, -0.92]),
-        block_line([-0.92, 0.0], [-0.56, 0.0]),
-        block_line([0.56, 0.0], [0.92, 0.0]),
-        EntityType::MText(Box::new(north_label)),
-    ];
+    let extras: Vec<EntityType> = match style {
+        NorthStyle::Classic => vec![
+            block_solid([0.0, 0.95], [0.38, -0.35], [0.0, -0.18]),
+            block_line([0.0, 0.95], [-0.38, -0.35]),
+            block_line([-0.38, -0.35], [0.0, -0.18]),
+            block_line([0.0, 0.95], [0.0, -0.92]),
+            block_line([-0.92, 0.0], [-0.56, 0.0]),
+            block_line([0.56, 0.0], [0.92, 0.0]),
+            block_mtext([0.0, 1.12], "N", 0.42, AttachmentPoint::BottomCenter),
+        ],
+        NorthStyle::CompassRose => {
+            let mut e = vec![
+                block_circle(0.56),
+                // North pointer (right half solid)
+                block_solid([0.0, 0.0], [0.0, 1.04], [0.18, 0.18]),
+                block_line([0.0, 1.04], [-0.18, 0.18]),
+                block_line([0.0, 1.04], [0.18, 0.18]),
+                // East pointer (lower half solid)
+                block_solid([0.0, 0.0], [0.88, 0.0], [0.18, -0.18]),
+                block_line([0.88, 0.0], [0.18, 0.18]),
+                block_line([0.88, 0.0], [0.18, -0.18]),
+                // South pointer (left half solid)
+                block_solid([0.0, 0.0], [0.0, -0.88], [-0.18, -0.18]),
+                block_line([0.0, -0.88], [-0.18, -0.18]),
+                block_line([0.0, -0.88], [0.18, -0.18]),
+                // West pointer (upper half solid)
+                block_solid([0.0, 0.0], [-0.88, 0.0], [-0.18, 0.18]),
+                block_line([-0.88, 0.0], [-0.18, 0.18]),
+                block_line([-0.88, 0.0], [-0.18, -0.18]),
+                block_line([0.0, -0.88], [0.0, 1.04]),
+                block_line([-0.88, 0.0], [0.88, 0.0]),
+                block_mtext([0.0, 1.16], "N", 0.42, AttachmentPoint::BottomCenter),
+                block_mtext([0.0, -1.06], "S", 0.24, AttachmentPoint::TopCenter),
+                block_mtext([1.06, 0.0], "E", 0.24, AttachmentPoint::MiddleLeft),
+                block_mtext([-1.06, 0.0], "W", 0.24, AttachmentPoint::MiddleRight),
+            ];
+            e.retain(|_| true);
+            e
+        }
+        NorthStyle::Architectural => vec![
+            block_solid([0.0, 0.96], [0.34, 0.08], [-0.34, 0.08]),
+            block_line([0.0, 0.96], [0.0, -0.90]),
+            block_line([-0.86, 0.0], [0.86, 0.0]),
+            block_line([-0.14, 0.08], [0.14, 0.08]),
+            block_mtext([0.0, 1.10], "N", 0.44, AttachmentPoint::BottomCenter),
+        ],
+    };
     for entity in extras {
         host.table_operation(TableOperation::BlockEntityAdd {
-            block: NORTH_BLOCK_NAME.to_string(),
+            block: block_name.to_string(),
             entity,
         })
         .map_err(|err| format!("Could not populate North block geometry: {err}"))?;
     }
 
-    Ok(NORTH_BLOCK_NAME.to_string())
+    Ok(block_name.to_string())
 }
 
-pub fn north_preview_wires(insertion: [f64; 3], scale: f64, rotation_deg: f64) -> Vec<PreviewWire> {
+fn north_local_to_world(
+    insertion: [f64; 3],
+    scale: f64,
+    rotation_deg: f64,
+    lx: f64,
+    ly: f64,
+) -> [f64; 3] {
     let rad = rotation_deg.to_radians();
     let (sin_r, cos_r) = rad.sin_cos();
-    let xform = |lx: f64, ly: f64| -> [f64; 3] {
-        let sx = lx * scale;
-        let sy = ly * scale;
-        [
-            insertion[0] + sx * cos_r - sy * sin_r,
-            insertion[1] + sx * sin_r + sy * cos_r,
-            insertion[2],
-        ]
+    let sx = lx * scale;
+    let sy = ly * scale;
+    [
+        insertion[0] + sx * cos_r - sy * sin_r,
+        insertion[1] + sx * sin_r + sy * cos_r,
+        insertion[2],
+    ]
+}
+
+fn format_north_offset_angle(offset_deg: f64, unit: AngleUnit) -> String {
+    let sign = if offset_deg > 1.0e-6 {
+        "+"
+    } else if offset_deg < -1.0e-6 {
+        "-"
+    } else {
+        ""
+    };
+    let mag = offset_deg.abs();
+    match unit {
+        AngleUnit::DmsBearings => {
+            let total_sec = (mag * 3600.0).round() as u64;
+            let d = total_sec / 3600;
+            let m = (total_sec % 3600) / 60;
+            let s = total_sec % 60;
+            if s == 0 && m == 0 {
+                format!("{sign}{d}°")
+            } else if s == 0 {
+                format!("{sign}{d}°{m:02}'")
+            } else {
+                format!("{sign}{d}°{m:02}'{s:02}\"")
+            }
+        }
+        AngleUnit::Gons => {
+            let gons = mag * (400.0 / 360.0);
+            format!("{sign}{gons:.4}g")
+        }
+        AngleUnit::AzimuthDeg => format!("{sign}{mag:.2}°"),
+    }
+}
+
+pub fn north_preview_wires_ex(
+    insertion: [f64; 3],
+    scale: f64,
+    rotation_deg: f64,
+    style: NorthStyle,
+    dual_north: bool,
+    true_north_offset_deg: f64,
+) -> Vec<PreviewWire> {
+    let xform = |lx: f64, ly: f64| north_local_to_world(insertion, scale, rotation_deg, lx, ly);
+    let mut wires = Vec::new();
+    let add_circle = |out: &mut Vec<PreviewWire>, r: f64, steps: usize| {
+        for i in 0..steps {
+            let a0 = (i as f64 / steps as f64) * std::f64::consts::TAU;
+            let a1 = ((i + 1) as f64 / steps as f64) * std::f64::consts::TAU;
+            out.push(PreviewWire::line(
+                xform(r * a0.cos(), r * a0.sin()),
+                xform(r * a1.cos(), r * a1.sin()),
+                None,
+            ));
+        }
     };
 
-    let mut wires = Vec::new();
-    let ring_steps = 16usize;
-    let ring_r = 0.72;
-    for i in 0..ring_steps {
-        let a0 = (i as f64 / ring_steps as f64) * std::f64::consts::TAU;
-        let a1 = ((i + 1) as f64 / ring_steps as f64) * std::f64::consts::TAU;
-        wires.push(PreviewWire::line(
-            xform(ring_r * a0.cos(), ring_r * a0.sin()),
-            xform(ring_r * a1.cos(), ring_r * a1.sin()),
-            None,
-        ));
+    match style {
+        NorthStyle::Classic => {
+            add_circle(&mut wires, 0.72, 16);
+            let arrow_pts = [[0.0, 0.95], [0.38, -0.35], [0.0, -0.18], [-0.38, -0.35]];
+            for i in 0..arrow_pts.len() {
+                let a = arrow_pts[i];
+                let b = arrow_pts[(i + 1) % arrow_pts.len()];
+                wires.push(PreviewWire::line(xform(a[0], a[1]), xform(b[0], b[1]), None));
+            }
+            wires.push(PreviewWire::line(xform(0.0, 0.95), xform(0.0, -0.92), None));
+            wires.push(PreviewWire::line(xform(-0.92, 0.0), xform(-0.56, 0.0), None));
+            wires.push(PreviewWire::line(xform(0.56, 0.0), xform(0.92, 0.0), None));
+        }
+        NorthStyle::CompassRose => {
+            add_circle(&mut wires, 0.78, 18);
+            add_circle(&mut wires, 0.56, 14);
+            let star = [
+                [0.0, 1.04],
+                [0.18, 0.18],
+                [0.88, 0.0],
+                [0.18, -0.18],
+                [0.0, -0.88],
+                [-0.18, -0.18],
+                [-0.88, 0.0],
+                [-0.18, 0.18],
+            ];
+            for i in 0..star.len() {
+                let a = star[i];
+                let b = star[(i + 1) % star.len()];
+                wires.push(PreviewWire::line(xform(a[0], a[1]), xform(b[0], b[1]), None));
+            }
+            wires.push(PreviewWire::line(xform(0.0, 1.04), xform(0.0, -0.88), None));
+            wires.push(PreviewWire::line(xform(-0.88, 0.0), xform(0.88, 0.0), None));
+        }
+        NorthStyle::Architectural => {
+            add_circle(&mut wires, 0.68, 16);
+            wires.push(PreviewWire::line(xform(0.0, 0.96), xform(0.34, 0.08), None));
+            wires.push(PreviewWire::line(xform(0.34, 0.08), xform(-0.34, 0.08), None));
+            wires.push(PreviewWire::line(xform(-0.34, 0.08), xform(0.0, 0.96), None));
+            wires.push(PreviewWire::line(xform(0.0, 0.96), xform(0.0, -0.90), None));
+            wires.push(PreviewWire::line(xform(-0.86, 0.0), xform(0.86, 0.0), None));
+        }
     }
-
-    let arrow_pts = [
-        [0.0, 0.95],
-        [0.38, -0.35],
-        [0.0, -0.18],
-        [-0.38, -0.35],
-    ];
-    for i in 0..arrow_pts.len() {
-        let a = arrow_pts[i];
-        let b = arrow_pts[(i + 1) % arrow_pts.len()];
-        wires.push(PreviewWire::line(xform(a[0], a[1]), xform(b[0], b[1]), None));
-    }
-    wires.push(PreviewWire::line(xform(0.0, 0.95), xform(0.0, -0.92), None));
-    wires.push(PreviewWire::line(xform(-0.92, 0.0), xform(-0.56, 0.0), None));
-    wires.push(PreviewWire::line(xform(0.56, 0.0), xform(0.92, 0.0), None));
 
     // Tiny 'N' glyph above tip
     wires.push(PreviewWire::line(xform(-0.14, 1.14), xform(-0.14, 1.50), None));
     wires.push(PreviewWire::line(xform(-0.14, 1.50), xform(0.14, 1.14), None));
     wires.push(PreviewWire::line(xform(0.14, 1.14), xform(0.14, 1.50), None));
+
+    if dual_north {
+        // Project North stem extension + True North ray + arc
+        wires.push(PreviewWire::line(xform(0.0, 1.60), xform(0.0, 1.98), None));
+        let tx = |lx: f64, ly: f64| {
+            north_local_to_world(insertion, scale, rotation_deg + true_north_offset_deg, lx, ly)
+        };
+        wires.push(PreviewWire::line(tx(0.0, 0.84), tx(0.0, 2.02), None));
+        wires.push(PreviewWire::line(tx(0.0, 2.02), tx(-0.13, 1.74), None));
+        wires.push(PreviewWire::line(tx(0.0, 2.02), tx(0.13, 1.74), None));
+        if true_north_offset_deg.abs() >= 0.05 {
+            let arc_steps = 12usize;
+            for i in 0..arc_steps {
+                let f0 = i as f64 / arc_steps as f64;
+                let f1 = (i + 1) as f64 / arc_steps as f64;
+                let p0 = north_local_to_world(
+                    insertion,
+                    scale,
+                    rotation_deg + true_north_offset_deg * f0,
+                    0.0,
+                    1.76,
+                );
+                let p1 = north_local_to_world(
+                    insertion,
+                    scale,
+                    rotation_deg + true_north_offset_deg * f1,
+                    0.0,
+                    1.76,
+                );
+                wires.push(PreviewWire::line(p0, p1, None));
+            }
+        }
+    }
     wires
 }
 
-pub fn build_north_insert(
+pub fn build_north_insert_for_block(
+    block_name: &str,
+    owner: Option<Handle>,
     insertion: [f64; 3],
     layer: &str,
     scale: f64,
     rotation_deg: f64,
 ) -> EntityType {
     let mut insert = Insert::new(
-        NORTH_BLOCK_NAME,
+        block_name,
         Vector3::new(insertion[0], insertion[1], insertion[2]),
     );
     insert.common.layer = layer.to_string();
@@ -1571,8 +1766,325 @@ pub fn build_north_insert(
     insert
         .common
         .extended_data
-        .upsert_record(annotation_record(TAG_KIND_NORTH, Handle::NULL));
+        .upsert_record(annotation_record(TAG_KIND_NORTH, owner.unwrap_or(Handle::NULL)));
     EntityType::Insert(insert)
+}
+
+/// Builds secondary CAD entities for Dual North mode (Project North vs True North ray,
+/// angular arc, and localized N.P. / N.R. angle labels).
+pub fn build_dual_north_entities(
+    owner: Option<Handle>,
+    insertion: [f64; 3],
+    layer: &str,
+    scale: f64,
+    rotation_deg: f64,
+    true_north_offset_deg: f64,
+    angle_unit: AngleUnit,
+    language: OutputLanguage,
+) -> Vec<EntityType> {
+    let mut out = Vec::new();
+    let owner_handle = owner.unwrap_or(Handle::NULL);
+    let world_line = |a: [f64; 3], b: [f64; 3]| -> EntityType {
+        let mut line = Line::from_points(Vector3::new(a[0], a[1], a[2]), Vector3::new(b[0], b[1], b[2]));
+        line.common.layer = layer.to_string();
+        line.common.linetype = "Continuous".to_string();
+        line.common
+            .extended_data
+            .upsert_record(annotation_record(TAG_KIND_NORTH, owner_handle));
+        EntityType::Line(line)
+    };
+    let make_label = |pos: [f64; 3], value: String, align: AttachmentPoint| -> EntityType {
+        let mut m = MText::with_value(&value, Vector3::new(pos[0], pos[1], pos[2]))
+            .with_height((0.28 * scale).max(0.05));
+        m.common.layer = layer.to_string();
+        m.common.linetype = "Continuous".to_string();
+        m.attachment_point = align;
+        m.rectangle_width = 0.0;
+        m.common
+            .extended_data
+            .upsert_record(annotation_record(TAG_KIND_NORTH, owner_handle));
+        EntityType::MText(Box::new(m))
+    };
+
+    // Project North reference ray & label
+    let pn0 = north_local_to_world(insertion, scale, rotation_deg, 0.0, 1.60);
+    let pn1 = north_local_to_world(insertion, scale, rotation_deg, 0.0, 1.98);
+    out.push(world_line(pn0, pn1));
+    let pn_lbl_pos = north_local_to_world(insertion, scale, rotation_deg, 0.0, 2.12);
+    out.push(make_label(
+        pn_lbl_pos,
+        language.project_north_short().to_string(),
+        AttachmentPoint::MiddleCenter,
+    ));
+
+    // True North pointer ray & open arrowhead
+    let true_rot = rotation_deg + true_north_offset_deg;
+    let tn_start = north_local_to_world(insertion, scale, true_rot, 0.0, 0.84);
+    let tn_tip = north_local_to_world(insertion, scale, true_rot, 0.0, 2.02);
+    let tn_l = north_local_to_world(insertion, scale, true_rot, -0.13, 1.74);
+    let tn_r = north_local_to_world(insertion, scale, true_rot, 0.13, 1.74);
+    out.push(world_line(tn_start, tn_tip));
+    out.push(world_line(tn_tip, tn_l));
+    out.push(world_line(tn_tip, tn_r));
+
+    if true_north_offset_deg.abs() >= 0.05 {
+        let mut arc = LwPolyline::new();
+        arc.common.layer = layer.to_string();
+        arc.common.linetype = "Continuous".to_string();
+        arc.elevation = insertion[2];
+        arc.is_closed = false;
+        let steps = 16usize;
+        for i in 0..=steps {
+            let frac = i as f64 / steps as f64;
+            let p = north_local_to_world(
+                insertion,
+                scale,
+                rotation_deg + true_north_offset_deg * frac,
+                0.0,
+                1.76,
+            );
+            arc.add_point(Vector2::new(p[0], p[1]));
+        }
+        arc.common
+            .extended_data
+            .upsert_record(annotation_record(TAG_KIND_NORTH, owner_handle));
+        out.push(EntityType::LwPolyline(arc));
+    }
+
+    let angle_str = format_north_offset_angle(true_north_offset_deg, angle_unit);
+    let tn_lbl_pos = north_local_to_world(insertion, scale, true_rot, 0.0, 2.34);
+    out.push(make_label(
+        tn_lbl_pos,
+        format!("{} ({angle_str})", language.true_north_short()),
+        AttachmentPoint::MiddleCenter,
+    ));
+
+    out
+}
+
+/// Builds a live 2D `DialogControl::Sketch` preview for the North arrow dialog,
+/// reflecting style, rotation, optional Dual North (Project vs True North), and scale.
+#[allow(clippy::too_many_arguments)]
+pub fn build_north_dialog_sketch(
+    style: NorthStyle,
+    rotation_deg: f64,
+    dual_north: bool,
+    true_north_offset_deg: f64,
+    angle_unit: AngleUnit,
+    language: OutputLanguage,
+    scale: f64,
+    width: f32,
+    height: f32,
+) -> Vec<SketchItem> {
+    let mut items = Vec::new();
+    items.push(SketchItem::Polyline {
+        points: vec![
+            [1.0, 1.0],
+            [width - 1.0, 1.0],
+            [width - 1.0, height - 1.0],
+            [1.0, height - 1.0],
+        ],
+        closed: true,
+        color: Some([110, 120, 135]),
+    });
+
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.56;
+    let px_scale = (height as f64 * (if dual_north { 0.19 } else { 0.27 })).max(18.0);
+    let to_screen = |rot_d: f64, lx: f64, ly: f64| -> [f32; 2] {
+        let rad = rot_d.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let wx = lx * cos_r - ly * sin_r;
+        let wy = lx * sin_r + ly * cos_r;
+        [
+            (cx + wx * px_scale) as f32,
+            (cy - wy * px_scale) as f32,
+        ]
+    };
+
+    let primary_color = Some([85, 200, 255]);
+    let accent_color = Some([245, 185, 75]);
+    let add_ring = |out: &mut Vec<SketchItem>, r: f64, color: Option<[u8; 3]>| {
+        let steps = 28usize;
+        let pts: Vec<[f32; 2]> = (0..steps)
+            .map(|i| {
+                let a = (i as f64 / steps as f64) * std::f64::consts::TAU;
+                to_screen(rotation_deg, r * a.cos(), r * a.sin())
+            })
+            .collect();
+        out.push(SketchItem::Polyline {
+            points: pts,
+            closed: true,
+            color,
+        });
+    };
+
+    match style {
+        NorthStyle::Classic => {
+            add_ring(&mut items, 0.72, primary_color);
+            items.push(SketchItem::Polyline {
+                points: vec![
+                    to_screen(rotation_deg, 0.0, 0.95),
+                    to_screen(rotation_deg, 0.38, -0.35),
+                    to_screen(rotation_deg, 0.0, -0.18),
+                    to_screen(rotation_deg, -0.38, -0.35),
+                ],
+                closed: true,
+                color: primary_color,
+            });
+            // Shaded right wing hatch lines
+            for frac in [0.25, 0.5, 0.75] {
+                items.push(SketchItem::Line {
+                    from: to_screen(rotation_deg, 0.0, 0.95 * (1.0 - frac) - 0.18 * frac),
+                    to: to_screen(rotation_deg, 0.38 * frac, 0.95 * (1.0 - frac) - 0.35 * frac),
+                    color: primary_color,
+                });
+            }
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, 0.0, 0.95),
+                to: to_screen(rotation_deg, 0.0, -0.92),
+                color: primary_color,
+            });
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, -0.92, 0.0),
+                to: to_screen(rotation_deg, -0.56, 0.0),
+                color: primary_color,
+            });
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, 0.56, 0.0),
+                to: to_screen(rotation_deg, 0.92, 0.0),
+                color: primary_color,
+            });
+        }
+        NorthStyle::CompassRose => {
+            add_ring(&mut items, 0.78, primary_color);
+            add_ring(&mut items, 0.56, Some([130, 155, 185]));
+            let star = [
+                [0.0, 1.04],
+                [0.18, 0.18],
+                [0.88, 0.0],
+                [0.18, -0.18],
+                [0.0, -0.88],
+                [-0.18, -0.18],
+                [-0.88, 0.0],
+                [-0.18, 0.18],
+            ];
+            items.push(SketchItem::Polyline {
+                points: star.iter().map(|p| to_screen(rotation_deg, p[0], p[1])).collect(),
+                closed: true,
+                color: primary_color,
+            });
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, 0.0, 1.04),
+                to: to_screen(rotation_deg, 0.0, -0.88),
+                color: primary_color,
+            });
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, -0.88, 0.0),
+                to: to_screen(rotation_deg, 0.88, 0.0),
+                color: primary_color,
+            });
+        }
+        NorthStyle::Architectural => {
+            add_ring(&mut items, 0.68, primary_color);
+            items.push(SketchItem::Polyline {
+                points: vec![
+                    to_screen(rotation_deg, 0.0, 0.96),
+                    to_screen(rotation_deg, 0.34, 0.08),
+                    to_screen(rotation_deg, -0.34, 0.08),
+                ],
+                closed: true,
+                color: primary_color,
+            });
+            for lx in [-0.14, 0.0, 0.14] {
+                items.push(SketchItem::Line {
+                    from: to_screen(rotation_deg, 0.0, 0.96),
+                    to: to_screen(rotation_deg, lx, 0.08),
+                    color: primary_color,
+                });
+            }
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, 0.0, 0.96),
+                to: to_screen(rotation_deg, 0.0, -0.90),
+                color: primary_color,
+            });
+            items.push(SketchItem::Line {
+                from: to_screen(rotation_deg, -0.86, 0.0),
+                to: to_screen(rotation_deg, 0.86, 0.0),
+                color: primary_color,
+            });
+        }
+    }
+
+    let n_pt = to_screen(rotation_deg, 0.0, 1.24);
+    items.push(SketchItem::Text {
+        at: [n_pt[0] - 4.0, n_pt[1] - 5.0],
+        text: "N".to_string(),
+        size: 11.0,
+        color: primary_color,
+    });
+
+    if dual_north {
+        let true_rot = rotation_deg + true_north_offset_deg;
+        items.push(SketchItem::Line {
+            from: to_screen(rotation_deg, 0.0, 1.56),
+            to: to_screen(rotation_deg, 0.0, 1.98),
+            color: primary_color,
+        });
+        let pn_pt = to_screen(rotation_deg, 0.0, 2.12);
+        items.push(SketchItem::Text {
+            at: [pn_pt[0] - 9.0, pn_pt[1] - 6.0],
+            text: language.project_north_short().to_string(),
+            size: 9.5,
+            color: primary_color,
+        });
+
+        items.push(SketchItem::Line {
+            from: to_screen(true_rot, 0.0, 0.84),
+            to: to_screen(true_rot, 0.0, 2.02),
+            color: accent_color,
+        });
+        items.push(SketchItem::Polyline {
+            points: vec![
+                to_screen(true_rot, -0.13, 1.74),
+                to_screen(true_rot, 0.0, 2.02),
+                to_screen(true_rot, 0.13, 1.74),
+            ],
+            closed: false,
+            color: accent_color,
+        });
+        if true_north_offset_deg.abs() >= 0.05 {
+            let arc_steps = 16usize;
+            let arc_pts: Vec<[f32; 2]> = (0..=arc_steps)
+                .map(|i| {
+                    let frac = i as f64 / arc_steps as f64;
+                    to_screen(rotation_deg + true_north_offset_deg * frac, 0.0, 1.76)
+                })
+                .collect();
+            items.push(SketchItem::Polyline {
+                points: arc_pts,
+                closed: false,
+                color: accent_color,
+            });
+        }
+        let tn_pt = to_screen(true_rot, 0.0, 2.26);
+        let ang = format_north_offset_angle(true_north_offset_deg, angle_unit);
+        items.push(SketchItem::Text {
+            at: [tn_pt[0] - 18.0, tn_pt[1] - 6.0],
+            text: format!("{} ({ang})", language.true_north_short()),
+            size: 9.5,
+            color: accent_color,
+        });
+    }
+
+    items.push(SketchItem::Text {
+        at: [10.0, height - 16.0],
+        text: format!("Scale: {scale:.2}×  ({} m symbol)", format!("{:.1}", scale * 2.0)),
+        size: 9.0,
+        color: Some([175, 185, 200]),
+    });
+
+    items
 }
 
 /// Builds a live 2D `DialogControl::Sketch` preview for a property boundary

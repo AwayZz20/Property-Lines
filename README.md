@@ -12,10 +12,10 @@ Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, adjust, of
 - **Reverse Direction & Station 1 (`PL_REVERSE`, `PL_START_VERTEX`)**: Reverses traversal direction (CW ↔ CCW) preserving arc curvature and lets you pick which corner becomes Station `1`, with live preview.
 - **Property Setbacks / Retranqueos (`PL_SETBACK`)**: Computes uniform or per-side inward setback polygons (supporting both straight and curved boundaries) with live buildable-area preview (`m²` & `%`) and optional buildable-area label on a dashed `Property Setback` layer.
 - **Tag Segments (`PL_TAG`)**: Annotates boundary edges on the outward side with rotated `MText` direction + distance labels (including curve radius `R` on arcs), optional perpendicular midpoint tick marks, and optional corner station labels with configurable station prefix (`E1`, `St.1`, `P1`, etc.).
-- **Multi-Unit Area Label (`PL_AREA`)**: Computes parcel area with guaranteed interior placement (Pole of Inaccessibility for concave L/U-shaped parcels), thousands grouping, selectable label language (`Area:` / `Área:`, etc.), and primary + optional secondary units (`m²`, `ha`, `ft²`, `acres`, `tareas`, `v²`).
+- **Multi-Unit Area & Perimeter Label (`PL_AREA`)**: Computes parcel area with guaranteed interior placement (Pole of Inaccessibility for concave L/U-shaped parcels), thousands grouping, selectable label language (`Area:` / `Área:`, etc.), primary + optional secondary units (`m²`, `ha`, `ft²`, `acres`, `tareas`, `v²`), optional perimeter line (`ml` / `m`), and linear length labeling on open boundaries.
 - **Multi-Language Data Table & Stations (`PL_TABLE`)**: Inserts a formatted CAD `Table` in **English, Español, Português, Français, Deutsch, Italiano, or Türkçe** (auto-detected from Open CAD Studio's active language `OCS_LANGUAGE` or selectable in-dialog), with prefixed station cells & corner station labels (`E1, E2...` / `E1-E2` or `St.1, St.2...` / `St.1-St.2`), optional **coordinates (North/East)**, **Curve data (`R`, `Δ`, `C`)**, **bottom Perimeter & Area summary row**, and **Replace existing table**.
 - **Refresh Linked Annotations (`PL_REFRESH`)**: Regenerates linked tags, area label, corner stations, and data table in one undo step using each parcel's saved formatting settings.
-- **North Arrow Block (`PL_NORTH`)**: Creates and inserts a CAD North arrow block (`OCS_NORTH_ARROW`) with configurable scale, rotation (`degrees` or `gons`), and live viewport preview.
+- **Proportional North Arrow & Dual North (`PL_NORTH`)**: Auto-scales proportionally to the selected or active property line, offers **3 symbol styles** (*Classic Survey*, *Compass Rose*, *Architectural Minimalist*), supports optional **Dual North (Project North + True North)** with angular offset arc and localized labels (`N.P.` / `N.R.` / `P.N.` / `T.N.`), rotation in `degrees` or `gons`, and live dialog + cursor preview.
 - **Import / Export CSV & Closure Report (`PL_IMPORT`, `PL_EXPORT`)**: Imports `.csv` survey tables (see [examples/](examples/)) and exports `.csv` + multi-language technical `.txt` traverse closure reports ($\Delta X, \Delta Y$, closure gap, `1:N` precision, multi-unit area).
 - **Native Integration**: Right-click context menu on Property Lines and read-only **"Property Line"** summary section in the native Properties palette (`OPENCAD_PROPERTY_LINES_META`) alongside backwards-compatible `OPENCAD_PROPERTY_LINES` XDATA.
 
@@ -25,7 +25,7 @@ Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, adjust, of
 
 1. Open **Open CAD Studio** -> **Plugin Manager**.
 2. Search for **Property Lines** in the **Plugins** list (or under **Add from GitHub**, enter `AwayZz20/Property-Lines` and click **Add repository**).
-3. Select the latest compatible version (`v0.5.1+`) and click **Install**, then restart Open CAD Studio.
+3. Select the latest compatible version (`v0.6.0+`) and click **Install**, then restart Open CAD Studio.
 
 ### Option 2: Manual Install (Windows x86_64)
 

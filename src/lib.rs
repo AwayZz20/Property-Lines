@@ -261,10 +261,16 @@ struct PendingAreaApply {
 
 #[derive(Clone)]
 struct PendingNorthApply {
+    owner: Option<Handle>,
     insertion: [f64; 3],
     scale: f64,
     rotation_deg: f64,
+    style: survey::NorthStyle,
+    dual_north: bool,
+    true_north_offset_deg: f64,
     angle_unit: survey::AngleUnit,
+    language: survey::OutputLanguage,
+    replace_existing: bool,
 }
 
 struct PropertyLinesPlugin {
@@ -545,6 +551,58 @@ impl PropertyLinesPlugin {
             .ok()
             .map(|u| *u)
             .unwrap_or(survey::AngleUnit::DmsBearings)
+    }
+
+    fn resolve_north_context(
+        &self,
+        host: &dyn HostApi,
+    ) -> (
+        Option<Handle>,
+        f64,
+        survey::AngleUnit,
+        survey::OutputLanguage,
+    ) {
+        let selection = host.selection();
+        if let Some(handle) = self.resolve_parcel_handle(host, &selection) {
+            if let Some(entity) = host.document().get_entity(handle) {
+                if let Ok((points, _, _)) = extract_polyline(entity) {
+                    let scale = drafting::default_north_scale(&points);
+                    let unit = read_table(entity.common().extended_data.get_record(XDATA_APP))
+                        .map(|csv| survey::csv_angle_unit(&csv))
+                        .unwrap_or_else(|| self.current_angle_unit());
+                    let lang = self.language_for_entity(entity);
+                    return (Some(handle), scale, unit, lang);
+                }
+            }
+        }
+        let mut combined_points = Vec::new();
+        let mut first_parcel: Option<(Handle, survey::AngleUnit, survey::OutputLanguage)> = None;
+        for entity in host.document().entities() {
+            let rec = entity.common().extended_data.get_record(XDATA_APP);
+            let Some(csv) = read_table(rec) else {
+                continue;
+            };
+            if let Ok((points, _, _)) = extract_polyline(entity) {
+                if first_parcel.is_none() {
+                    first_parcel = Some((
+                        entity.common().handle,
+                        survey::csv_angle_unit(&csv),
+                        self.language_for_entity(entity),
+                    ));
+                }
+                combined_points.extend(points);
+            }
+        }
+        if let Some((handle, unit, lang)) = first_parcel {
+            let scale = drafting::default_north_scale(&combined_points);
+            return (Some(handle), scale, unit, lang);
+        }
+        (
+            None,
+            1.0,
+            self.current_angle_unit(),
+            self.current_language(),
+        )
     }
 
     fn current_language(&self) -> survey::OutputLanguage {
@@ -1119,13 +1177,13 @@ impl PropertyLinesPlugin {
         match handles.as_slice() {
             [] => {
                 host.start_interactive(Box::new(PickSingleBoundaryCommand::new(
-                    "Select a closed property line polyline to label its area (m²):",
+                    "Select a property line polyline to label its area (m²) / perimeter (ml):",
                     "PL_AREA_PICKED",
                     Arc::clone(&self.pending_pick),
                 )));
             }
             [handle] => self.start_area_label(host, *handle),
-            _ => host.push_error("Select a single closed polyline, then click Area (m²)."),
+            _ => host.push_error("Select a single polyline, then click Area (m²)."),
         }
     }
 
@@ -1146,26 +1204,43 @@ impl PropertyLinesPlugin {
             && (points[0][0] - points.last().unwrap()[0])
                 .hypot(points[0][1] - points.last().unwrap()[1])
                 <= 1.0e-4;
+        let is_closed_area = boundary.area.is_some() || endpoints_meet;
         let area_m2 = if let Some(area) = boundary.area {
-            area
+            Some(area)
         } else if endpoints_meet {
-            survey::signed_area(&boundary.vertices).abs()
+            Some(survey::signed_area(&boundary.vertices).abs())
         } else {
-            host.push_error("The selected property line must be closed to compute its area (m²).");
-            return;
+            None
         };
-        if !area_m2.is_finite() || area_m2 <= 1.0e-9 {
-            host.push_error("The selected polyline encloses zero area.");
+        if let Some(area) = area_m2 {
+            if !area.is_finite() || area <= 1.0e-9 {
+                host.push_error("The selected polyline encloses zero area.");
+                return;
+            }
+        }
+        let perimeter_m = survey::boundary_perimeter(&boundary);
+        if area_m2.is_none() && (!perimeter_m.is_finite() || perimeter_m <= 1.0e-6) {
+            host.push_error("The selected polyline has zero length.");
             return;
         }
-        let centroid = drafting::parcel_centroid_with_bulges(&points, &bulges).unwrap_or(points[0]);
+        let centroid = drafting::parcel_centroid_with_bulges(&points, &bulges)
+            .unwrap_or_else(|| {
+                let n = points.len().max(1) as f64;
+                let (sx, sy, sz) = points.iter().fold((0.0, 0.0, 0.0), |(ax, ay, az), p| {
+                    (ax + p[0], ay + p[1], az + p[2])
+                });
+                [sx / n, sy / n, sz / n]
+            });
         let default_height = drafting::default_annotation_height(&points) * 1.25;
         let saved = drafting::read_meta_value(
             entity.common().extended_data.get_record(XDATA_META_APP),
             "cfg_area",
         )
         .and_then(tools::SavedAreaConfig::decode);
-        let lang = self.language_for_entity(&entity);
+        let lang = saved
+            .as_ref()
+            .map(|c| c.language)
+            .unwrap_or_else(|| self.language_for_entity(&entity));
         if let Ok(mut slot) = self.pending_area.lock() {
             *slot = None;
         }
@@ -1173,6 +1248,8 @@ impl PropertyLinesPlugin {
             handle,
             stage: AreaStage::Dialog,
             area_m2,
+            perimeter_m,
+            closed: is_closed_area,
             centroid,
             prefix: saved
                 .as_ref()
@@ -1189,6 +1266,14 @@ impl PropertyLinesPlugin {
             secondary_unit: saved.as_ref().and_then(|c| c.secondary_unit),
             use_grouping: saved.as_ref().map(|c| c.use_grouping).unwrap_or(true),
             two_lines: saved.as_ref().map(|c| c.two_lines).unwrap_or(false),
+            include_perimeter: saved
+                .as_ref()
+                .map(|c| c.include_perimeter)
+                .unwrap_or(area_m2.is_none()),
+            perimeter_unit: saved
+                .as_ref()
+                .map(|c| c.perimeter_unit.clone())
+                .unwrap_or_else(|| "ml".to_string()),
             text_height: saved.as_ref().map(|c| c.text_height).unwrap_or(default_height),
             decimals: saved.as_ref().map(|c| c.decimals).unwrap_or(2),
             auto_center: false,
@@ -1260,15 +1345,23 @@ impl PropertyLinesPlugin {
         if let Ok(mut slot) = self.pending_north.lock() {
             *slot = None;
         }
-        let unit = self.current_angle_unit();
+        let (owner, recommended_scale, unit, language) = self.resolve_north_context(host);
         host.start_interactive(Box::new(NorthArrowCommand {
+            owner,
             stage: NorthArrowStage::Dialog,
-            scale: 1.0,
+            recommended_scale,
+            scale: recommended_scale,
             rotation_deg: 0.0,
+            style: survey::NorthStyle::Classic,
+            dual_north: false,
+            true_north_offset_deg: 15.0,
+            replace_existing: owner.is_some(),
             angle_unit: unit,
+            language,
             error: None,
             pending_north: Arc::clone(&self.pending_north),
             shared_unit: Arc::clone(&self.angle_unit),
+            shared_language: Arc::clone(&self.language),
         }));
     }
 
@@ -1283,7 +1376,7 @@ impl PropertyLinesPlugin {
         };
         let layer = ensure_property_line_layer(host);
         host.begin_undo_group("Insert Property Line North Arrow");
-        let block_name = match drafting::ensure_north_arrow_block(host) {
+        let block_name = match drafting::ensure_north_style_block(host, pending.style) {
             Ok(name) => name,
             Err(err) => {
                 host.end_undo_group();
@@ -1291,13 +1384,36 @@ impl PropertyLinesPlugin {
                 return;
             }
         };
-        let insert = drafting::build_north_insert(
+        if pending.replace_existing {
+            if let Some(owner) = pending.owner {
+                drafting::remove_existing_annotations(
+                    host,
+                    owner,
+                    drafting::cleanup_kinds_for_north(),
+                );
+            }
+        }
+        let mut to_add = vec![drafting::build_north_insert_for_block(
+            &block_name,
+            pending.owner,
             pending.insertion,
             &layer,
             pending.scale,
             pending.rotation_deg,
-        );
-        host.add_entity(insert);
+        )];
+        if pending.dual_north {
+            to_add.extend(drafting::build_dual_north_entities(
+                pending.owner,
+                pending.insertion,
+                &layer,
+                pending.scale,
+                pending.rotation_deg,
+                pending.true_north_offset_deg,
+                pending.angle_unit,
+                pending.language,
+            ));
+        }
+        host.add_entities(to_add);
         host.bump_geometry();
         host.set_dirty();
         host.end_undo_group();
@@ -1310,8 +1426,14 @@ impl PropertyLinesPlugin {
                 format!("{gons:.4} gon ({:.1}°)", pending.rotation_deg)
             }
         };
+        let dual_note = if pending.dual_north {
+            format!(", dual offset {:.1}°", pending.true_north_offset_deg)
+        } else {
+            String::new()
+        };
         host.push_info(&format!(
-            "Inserted North arrow block '{block_name}' on layer '{layer}' (scale {:.2}, rotation {rot_text}).",
+            "Inserted {} North block '{block_name}' on layer '{layer}' (scale {:.2}×, rotation {rot_text}{dual_note}).",
+            pending.style.label_name(),
             pending.scale
         ));
     }
@@ -1810,9 +1932,11 @@ impl PropertyLinesPlugin {
             groups_refreshed += 1;
         }
 
-        // 2. Area label (if parcel is closed / has area)
+        // 2. Area / Perimeter label
         if drafting::has_annotations_of_kind(host, handle, drafting::cleanup_kinds_for_area()) {
-            if let Some(area_m2) = boundary.area.filter(|a| a.is_finite() && *a > 1.0e-9) {
+            let perimeter_m = survey::boundary_perimeter(&boundary);
+            let area_opt = boundary.area.filter(|a| a.is_finite() && *a > 1.0e-9);
+            if area_opt.is_some() || (perimeter_m.is_finite() && perimeter_m > 1.0e-6) {
                 let area_lang = saved_table
                     .as_ref()
                     .map(|c| c.language)
@@ -1828,6 +1952,9 @@ impl PropertyLinesPlugin {
                         secondary_unit: None,
                         use_grouping: true,
                         two_lines: false,
+                        language: area_lang,
+                        include_perimeter: area_opt.is_none(),
+                        perimeter_unit: "ml".to_string(),
                     });
                 let pos = drafting::parcel_centroid_with_bulges(&points, &bulges)
                     .or_else(|| drafting::find_existing_annotation_insertion(host, handle, "area"))
@@ -1841,7 +1968,7 @@ impl PropertyLinesPlugin {
                     handle,
                     pos,
                     &layer,
-                    &cfg.format_area(area_m2),
+                    &cfg.format_label(area_opt, perimeter_m, closed),
                     cfg.text_height,
                 ));
                 groups_refreshed += 1;
@@ -4327,7 +4454,9 @@ enum AreaStage {
 struct AreaOptionsCommand {
     handle: Handle,
     stage: AreaStage,
-    area_m2: f64,
+    area_m2: Option<f64>,
+    perimeter_m: f64,
+    closed: bool,
     centroid: [f64; 3],
     prefix: String,
     unit: String,
@@ -4335,6 +4464,8 @@ struct AreaOptionsCommand {
     secondary_unit: Option<survey::AreaUnit>,
     use_grouping: bool,
     two_lines: bool,
+    include_perimeter: bool,
+    perimeter_unit: String,
     text_height: f64,
     decimals: usize,
     auto_center: bool,
@@ -4357,15 +4488,19 @@ impl AreaOptionsCommand {
             secondary_unit: self.secondary_unit,
             use_grouping: self.use_grouping,
             two_lines: self.two_lines,
+            language: self.language,
+            include_perimeter: self.include_perimeter,
+            perimeter_unit: self.perimeter_unit.clone(),
         }
     }
 
     fn formatted_text(&self) -> String {
-        self.saved_config().format_area(self.area_m2)
+        self.saved_config()
+            .format_label(self.area_m2, self.perimeter_m, self.closed)
     }
 
     fn preview_line(&self) -> String {
-        let single_line = self.formatted_text().replace("\\P", " / ");
+        let single_line = self.formatted_text().replace("\\P", "  |  ");
         format!("Label preview: {single_line}")
     }
 
@@ -4417,6 +4552,12 @@ impl AreaOptionsCommand {
         if let Some(DialogValue::Bool(tl)) = values.get("two_lines") {
             self.two_lines = *tl;
         }
+        if let Some(DialogValue::Bool(ip)) = values.get("include_perimeter") {
+            self.include_perimeter = *ip;
+        }
+        if let Some(DialogValue::Text(pu)) = values.get("perimeter_unit") {
+            self.perimeter_unit = pu.trim().to_string();
+        }
         if let Some(DialogValue::Bool(c)) = values.get("center") {
             self.auto_center = *c;
         }
@@ -4448,9 +4589,11 @@ impl AreaOptionsCommand {
 impl InteractiveCommand for AreaOptionsCommand {
     fn prompt(&self) -> String {
         match self.stage {
-            AreaStage::Dialog => "Configure parcel area label and click Place Label:".to_string(),
+            AreaStage::Dialog => {
+                "Configure parcel area & perimeter label and click Place Label:".to_string()
+            }
             AreaStage::PlacePoint => {
-                "Click location in drawing to place the parcel area label:".to_string()
+                "Click location in drawing to place the parcel label:".to_string()
             }
             AreaStage::Done => String::new(),
         }
@@ -4460,8 +4603,13 @@ impl InteractiveCommand for AreaOptionsCommand {
         if self.stage != AreaStage::Dialog {
             return None;
         }
-        let mut dialog = DialogDef::new("Property Line Area Label (m²)")
-            .width(520.0)
+        let dlg_title = if self.area_m2.is_some() {
+            "Property Line Area & Perimeter Label"
+        } else {
+            "Property Line Perimeter / Length Label"
+        };
+        let mut dialog = DialogDef::new(dlg_title)
+            .width(540.0)
             .submit_label("Place Label")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -4471,22 +4619,30 @@ impl InteractiveCommand for AreaOptionsCommand {
                 align_h: None,
             });
         }
+        let summary_header = match self.area_m2 {
+            Some(area) => format!(
+                "Area: {} m²  ({} ha | {} tareas)  •  Perimeter: {} ml",
+                survey::format_grouped_number(area, 2, true),
+                survey::format_grouped_number(
+                    survey::AreaUnit::Hectares.convert_from_m2(area),
+                    4,
+                    true
+                ),
+                survey::format_grouped_number(
+                    survey::AreaUnit::Tareas.convert_from_m2(area),
+                    4,
+                    true
+                ),
+                survey::format_grouped_number(self.perimeter_m, 2, true),
+            ),
+            None => format!(
+                "Open boundary length: {} ml",
+                survey::format_grouped_number(self.perimeter_m, 2, true),
+            ),
+        };
         dialog = dialog
             .with_control(DialogControl::StyledText {
-                text: format!(
-                    "Calculated parcel area: {} m²  ({} ha  |  {} tareas)",
-                    survey::format_grouped_number(self.area_m2, 2, true),
-                    survey::format_grouped_number(
-                        survey::AreaUnit::Hectares.convert_from_m2(self.area_m2),
-                        4,
-                        true
-                    ),
-                    survey::format_grouped_number(
-                        survey::AreaUnit::Tareas.convert_from_m2(self.area_m2),
-                        4,
-                        true
-                    ),
-                ),
+                text: summary_header,
                 style: TextStyle::Strong,
                 align_h: None,
             })
@@ -4500,33 +4656,37 @@ impl InteractiveCommand for AreaOptionsCommand {
                 label: "Label language".to_string(),
                 options: survey::OutputLanguage::dialog_options(),
                 default_index: self.language.choice_index(),
-            })
-            .with_row(DialogRow::new(vec![
-                DialogControl::Choice {
-                    id: "primary_unit".to_string(),
-                    label: "Primary unit".to_string(),
-                    options: survey::AreaUnit::primary_dialog_options(),
-                    default_index: self.primary_unit.choice_index(),
-                },
-                DialogControl::Choice {
-                    id: "secondary_unit".to_string(),
-                    label: "Secondary unit".to_string(),
-                    options: survey::AreaUnit::secondary_dialog_options(),
-                    default_index: survey::AreaUnit::to_secondary_index(self.secondary_unit),
-                },
-            ]))
-            .with_row(DialogRow::new(vec![
-                DialogControl::Text {
-                    id: "prefix".to_string(),
-                    label: "Label prefix".to_string(),
-                    default: self.prefix.clone(),
-                },
-                DialogControl::Text {
-                    id: "unit".to_string(),
-                    label: "Custom symbol (optional)".to_string(),
-                    default: self.unit.clone(),
-                },
-            ]))
+            });
+        if self.area_m2.is_some() {
+            dialog = dialog
+                .with_row(DialogRow::new(vec![
+                    DialogControl::Choice {
+                        id: "primary_unit".to_string(),
+                        label: "Primary unit".to_string(),
+                        options: survey::AreaUnit::primary_dialog_options(),
+                        default_index: self.primary_unit.choice_index(),
+                    },
+                    DialogControl::Choice {
+                        id: "secondary_unit".to_string(),
+                        label: "Secondary unit".to_string(),
+                        options: survey::AreaUnit::secondary_dialog_options(),
+                        default_index: survey::AreaUnit::to_secondary_index(self.secondary_unit),
+                    },
+                ]))
+                .with_row(DialogRow::new(vec![
+                    DialogControl::Text {
+                        id: "prefix".to_string(),
+                        label: "Area prefix".to_string(),
+                        default: self.prefix.clone(),
+                    },
+                    DialogControl::Text {
+                        id: "unit".to_string(),
+                        label: "Custom symbol (optional)".to_string(),
+                        default: self.unit.clone(),
+                    },
+                ]));
+        }
+        dialog = dialog
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
                     id: "height".to_string(),
@@ -4556,7 +4716,28 @@ impl InteractiveCommand for AreaOptionsCommand {
                     label: "Secondary unit on second line".to_string(),
                     default: self.two_lines,
                 },
-            ]))
+            ]));
+        if self.area_m2.is_some() {
+            dialog = dialog.with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
+                    id: "include_perimeter".to_string(),
+                    label: "Include perimeter in label (ml / m)".to_string(),
+                    default: self.include_perimeter,
+                },
+                DialogControl::Text {
+                    id: "perimeter_unit".to_string(),
+                    label: "Perimeter unit (ml / m)".to_string(),
+                    default: self.perimeter_unit.clone(),
+                },
+            ]));
+        } else {
+            dialog = dialog.with_control(DialogControl::Text {
+                id: "perimeter_unit".to_string(),
+                label: "Linear unit (ml / m)".to_string(),
+                default: self.perimeter_unit.clone(),
+            });
+        }
+        dialog = dialog
             .with_control(DialogControl::Checkbox {
                 id: "center".to_string(),
                 label: "Place automatically inside parcel center (supports L/U shapes)".to_string(),
@@ -4564,7 +4745,7 @@ impl InteractiveCommand for AreaOptionsCommand {
             })
             .with_control(DialogControl::Checkbox {
                 id: "replace".to_string(),
-                label: "Replace existing area label on this boundary".to_string(),
+                label: "Replace existing label on this boundary".to_string(),
                 default: self.replace_existing,
             });
         Some(dialog)
@@ -4644,23 +4825,85 @@ enum NorthArrowStage {
 }
 
 struct NorthArrowCommand {
+    owner: Option<Handle>,
     stage: NorthArrowStage,
+    recommended_scale: f64,
     scale: f64,
     rotation_deg: f64,
+    style: survey::NorthStyle,
+    dual_north: bool,
+    true_north_offset_deg: f64,
+    replace_existing: bool,
     angle_unit: survey::AngleUnit,
+    language: survey::OutputLanguage,
     error: Option<String>,
     pending_north: Arc<Mutex<Option<PendingNorthApply>>>,
     shared_unit: Arc<Mutex<survey::AngleUnit>>,
+    shared_language: Arc<Mutex<survey::OutputLanguage>>,
 }
 
 impl NorthArrowCommand {
-    fn rotation_display_value(&self) -> f64 {
-        match self.angle_unit {
-            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => self.rotation_deg,
+    fn angle_to_display(deg: f64, unit: survey::AngleUnit) -> f64 {
+        match unit {
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => deg,
             survey::AngleUnit::Gons => {
-                let g = self.rotation_deg * (400.0 / 360.0);
+                let g = deg * (400.0 / 360.0);
                 (g * 10_000.0).round() / 10_000.0
             }
+        }
+    }
+
+    fn display_to_deg(raw: f64, unit: survey::AngleUnit) -> f64 {
+        match unit {
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => raw,
+            survey::AngleUnit::Gons => raw * (360.0 / 400.0),
+        }
+    }
+
+    fn preview_items(&self) -> Vec<ocs_plugin_api::dialog::SketchItem> {
+        drafting::build_north_dialog_sketch(
+            self.style,
+            self.rotation_deg,
+            self.dual_north,
+            self.true_north_offset_deg,
+            self.angle_unit,
+            self.language,
+            self.scale,
+            420.0,
+            155.0,
+        )
+    }
+
+    fn sync_live_fields(&mut self, values: &HashMap<String, DialogValue>) {
+        if let Some(DialogValue::Choice { index, .. }) = values.get("style") {
+            self.style = survey::NorthStyle::from_choice_index(*index);
+        }
+        if let Some(DialogValue::Choice { index, .. }) = values.get("language") {
+            self.language = survey::OutputLanguage::from_choice_index(*index);
+            if let Ok(mut slot) = self.shared_language.lock() {
+                *slot = self.language;
+            }
+        }
+        if let Some(DialogValue::Number(s)) = values.get("scale") {
+            if s.is_finite() && *s > 0.0 {
+                self.scale = *s;
+            }
+        }
+        if let Some(DialogValue::Number(r)) = values.get("rotation") {
+            if r.is_finite() {
+                self.rotation_deg = Self::display_to_deg(*r, self.angle_unit);
+            }
+        }
+        if let Some(DialogValue::Bool(dn)) = values.get("dual_north") {
+            self.dual_north = *dn;
+        }
+        if let Some(DialogValue::Number(off)) = values.get("true_north_offset") {
+            if off.is_finite() {
+                self.true_north_offset_deg = Self::display_to_deg(*off, self.angle_unit);
+            }
+        }
+        if let Some(DialogValue::Bool(rep)) = values.get("replace") {
+            self.replace_existing = *rep;
         }
     }
 }
@@ -4669,10 +4912,10 @@ impl InteractiveCommand for NorthArrowCommand {
     fn prompt(&self) -> String {
         match self.stage {
             NorthArrowStage::Dialog => {
-                "Configure North Arrow block options (Esc to cancel):".to_string()
+                "Configure North Arrow symbol, scale, and orientation (Esc to cancel):".to_string()
             }
             NorthArrowStage::PlacePoint => {
-                "Click location in drawing to place the North Arrow block:".to_string()
+                "Click location in drawing to place the North Arrow symbol:".to_string()
             }
             NorthArrowStage::Done => String::new(),
         }
@@ -4683,7 +4926,7 @@ impl InteractiveCommand for NorthArrowCommand {
             return None;
         }
         let mut dialog = DialogDef::new("Property Line North Arrow")
-            .width(460.0)
+            .width(500.0)
             .submit_label("Place North")
             .cancel_label("Cancel");
         if let Some(err) = &self.error {
@@ -4693,20 +4936,56 @@ impl InteractiveCommand for NorthArrowCommand {
                 align_h: None,
             });
         }
-        let (rot_label, rot_min, rot_max, rot_step) = match self.angle_unit {
-            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => {
-                ("Rotation (degrees, CCW)", -360.0, 360.0, 5.0)
-            }
-            survey::AngleUnit::Gons => ("Rotation (gons 0–400, CCW)", -400.0, 400.0, 5.0),
+        let (rot_label, off_label, rot_min, rot_max, rot_step) = match self.angle_unit {
+            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => (
+                "Rotation (degrees, CCW)",
+                "True North offset (degrees, CCW)",
+                -360.0,
+                360.0,
+                5.0,
+            ),
+            survey::AngleUnit::Gons => (
+                "Rotation (gons 0–400, CCW)",
+                "True North offset (gons, CCW)",
+                -400.0,
+                400.0,
+                5.0,
+            ),
+        };
+        let auto_msg = if self.owner.is_some() {
+            format!(
+                "Auto-sized to parcel: {:.2}× (symbol height ≈ {:.1} m). 0 = North (+Y).",
+                self.recommended_scale,
+                self.recommended_scale * 2.0
+            )
+        } else {
+            "No property line found in drawing (default scale 1.00×). 0 = North (+Y).".to_string()
         };
         dialog = dialog
             .with_control(DialogControl::InfoText {
-                text: format!(
-                    "Inserts CAD block '{}' on the Property Line layer. Rotation 0 points North (+Y).",
-                    drafting::NORTH_BLOCK_NAME
-                ),
+                text: auto_msg,
                 align_h: None,
             })
+            .with_control(DialogControl::Sketch {
+                id: "north_preview".to_string(),
+                width: 420.0,
+                height: 155.0,
+                items: self.preview_items(),
+            })
+            .with_row(DialogRow::new(vec![
+                DialogControl::Choice {
+                    id: "style".to_string(),
+                    label: "North symbol style".to_string(),
+                    options: survey::NorthStyle::dialog_options(),
+                    default_index: self.style.choice_index(),
+                },
+                DialogControl::Choice {
+                    id: "language".to_string(),
+                    label: "Dual label language".to_string(),
+                    options: survey::OutputLanguage::dialog_options(),
+                    default_index: self.language.choice_index(),
+                },
+            ]))
             .with_control(DialogControl::Choice {
                 id: DIALOG_ANGLE_UNIT_ID.to_string(),
                 label: "Angle unit".to_string(),
@@ -4720,7 +4999,7 @@ impl InteractiveCommand for NorthArrowCommand {
             .with_row(DialogRow::new(vec![
                 DialogControl::Number {
                     id: "scale".to_string(),
-                    label: "Block scale factor".to_string(),
+                    label: "Symbol scale factor".to_string(),
                     default: self.scale,
                     min: Some(0.05),
                     max: Some(1000.0),
@@ -4729,42 +5008,68 @@ impl InteractiveCommand for NorthArrowCommand {
                 DialogControl::Number {
                     id: "rotation".to_string(),
                     label: rot_label.to_string(),
-                    default: self.rotation_display_value(),
+                    default: Self::angle_to_display(self.rotation_deg, self.angle_unit),
+                    min: Some(rot_min),
+                    max: Some(rot_max),
+                    step: Some(rot_step),
+                },
+            ]))
+            .with_row(DialogRow::new(vec![
+                DialogControl::Checkbox {
+                    id: "dual_north".to_string(),
+                    label: "Dual display (Project North + True North)".to_string(),
+                    default: self.dual_north,
+                },
+                DialogControl::Number {
+                    id: "true_north_offset".to_string(),
+                    label: off_label.to_string(),
+                    default: Self::angle_to_display(self.true_north_offset_deg, self.angle_unit),
                     min: Some(rot_min),
                     max: Some(rot_max),
                     step: Some(rot_step),
                 },
             ]));
+        if self.owner.is_some() {
+            dialog = dialog.with_control(DialogControl::Checkbox {
+                id: "replace".to_string(),
+                label: "Replace previous North arrow linked to this parcel".to_string(),
+                default: self.replace_existing,
+            });
+        }
         Some(dialog)
     }
 
     fn on_dialog_action(&mut self, event: DialogEvent) -> DialogActionResponse {
-        if self.stage != NorthArrowStage::Dialog || event.control_id != DIALOG_ANGLE_UNIT_ID {
+        if self.stage != NorthArrowStage::Dialog {
             return DialogActionResponse::None;
         }
-        if let Some(DialogValue::Number(s)) = event.current_values.get("scale") {
-            if s.is_finite() && *s > 0.0 {
-                self.scale = *s;
-            }
+        self.sync_live_fields(&event.current_values);
+        if event.control_id == DIALOG_ANGLE_UNIT_ID {
+            let next_unit = match event.value {
+                Some(DialogValue::Choice { index, .. }) => {
+                    survey::AngleUnit::from_choice_index(index)
+                }
+                _ => extract_angle_unit(&event.current_values, self.angle_unit),
+            };
+            self.angle_unit = next_unit;
+            set_shared_angle_unit(&self.shared_unit, next_unit);
+            return match self.modal_dialog() {
+                Some(def) => DialogActionResponse::ReplaceDialog(Box::new(def)),
+                None => DialogActionResponse::None,
+            };
         }
-        if let Some(DialogValue::Number(r)) = event.current_values.get("rotation") {
-            if r.is_finite() {
-                self.rotation_deg = match self.angle_unit {
-                    survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => *r,
-                    survey::AngleUnit::Gons => *r * (360.0 / 400.0),
-                };
-            }
+        if matches!(
+            event.control_id.as_str(),
+            "style" | "language" | "scale" | "rotation" | "dual_north" | "true_north_offset"
+        ) {
+            let mut updates = HashMap::new();
+            updates.insert(
+                "north_preview".to_string(),
+                DialogValue::Sketch(self.preview_items()),
+            );
+            return DialogActionResponse::UpdateValues(updates);
         }
-        let next_unit = match event.value {
-            Some(DialogValue::Choice { index, .. }) => survey::AngleUnit::from_choice_index(index),
-            _ => extract_angle_unit(&event.current_values, self.angle_unit),
-        };
-        self.angle_unit = next_unit;
-        set_shared_angle_unit(&self.shared_unit, next_unit);
-        match self.modal_dialog() {
-            Some(def) => DialogActionResponse::ReplaceDialog(Box::new(def)),
-            None => DialogActionResponse::None,
-        }
+        DialogActionResponse::None
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
@@ -4777,14 +5082,7 @@ impl InteractiveCommand for NorthArrowCommand {
                 let unit = extract_angle_unit(&values, self.angle_unit);
                 self.angle_unit = unit;
                 set_shared_angle_unit(&self.shared_unit, unit);
-                if let Some(DialogValue::Number(r)) = values.get("rotation") {
-                    if r.is_finite() {
-                        self.rotation_deg = match unit {
-                            survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => *r,
-                            survey::AngleUnit::Gons => *r * (360.0 / 400.0),
-                        };
-                    }
-                }
+                self.sync_live_fields(&values);
                 let scale = match values.get("scale") {
                     Some(DialogValue::Number(v)) if v.is_finite() && *v > 0.0 => *v,
                     _ => {
@@ -4800,10 +5098,18 @@ impl InteractiveCommand for NorthArrowCommand {
                         return CommandStep::NeedPoint;
                     }
                 };
-                self.rotation_deg = match unit {
-                    survey::AngleUnit::DmsBearings | survey::AngleUnit::AzimuthDeg => rotation_raw,
-                    survey::AngleUnit::Gons => rotation_raw * (360.0 / 400.0),
-                };
+                self.rotation_deg = Self::display_to_deg(rotation_raw, unit);
+                if self.dual_north {
+                    let off_raw = match values.get("true_north_offset") {
+                        Some(DialogValue::Number(v)) if v.is_finite() => *v,
+                        _ => {
+                            self.error =
+                                Some("True North offset must be a valid angle.".to_string());
+                            return CommandStep::NeedPoint;
+                        }
+                    };
+                    self.true_north_offset_deg = Self::display_to_deg(off_raw, unit);
+                }
                 self.error = None;
                 self.stage = NorthArrowStage::PlacePoint;
                 CommandStep::NeedPoint
@@ -4815,7 +5121,14 @@ impl InteractiveCommand for NorthArrowCommand {
         if self.stage != NorthArrowStage::PlacePoint || !point.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        drafting::north_preview_wires(point, self.scale, self.rotation_deg)
+        drafting::north_preview_wires_ex(
+            point,
+            self.scale,
+            self.rotation_deg,
+            self.style,
+            self.dual_north,
+            self.true_north_offset_deg,
+        )
     }
 
     fn on_point(&mut self, point: [f64; 3]) -> CommandStep {
@@ -4825,10 +5138,16 @@ impl InteractiveCommand for NorthArrowCommand {
         self.stage = NorthArrowStage::Done;
         if let Ok(mut slot) = self.pending_north.lock() {
             *slot = Some(PendingNorthApply {
+                owner: self.owner,
                 insertion: point,
                 scale: self.scale,
                 rotation_deg: self.rotation_deg,
+                style: self.style,
+                dual_north: self.dual_north,
+                true_north_offset_deg: self.true_north_offset_deg,
                 angle_unit: self.angle_unit,
+                language: self.language,
+                replace_existing: self.replace_existing,
             });
         }
         CommandStep::Dispatch("PL_APPLY_NORTH".to_string())
@@ -5336,7 +5655,9 @@ mod existing_polyline_tests {
         let mut area_cmd = AreaOptionsCommand {
             handle: Handle::new(11),
             stage: AreaStage::Dialog,
-            area_m2: 252.45,
+            area_m2: Some(252.45),
+            perimeter_m: 64.20,
+            closed: true,
             centroid: [6.75, 9.35, 0.0],
             prefix: "Área:".to_string(),
             unit: "m²".to_string(),
@@ -5344,6 +5665,8 @@ mod existing_polyline_tests {
             secondary_unit: None,
             use_grouping: true,
             two_lines: false,
+            include_perimeter: false,
+            perimeter_unit: "ml".to_string(),
             text_height: 0.7,
             decimals: 2,
             auto_center: false,
@@ -5355,12 +5678,14 @@ mod existing_polyline_tests {
             shared_language: Arc::new(Mutex::new(survey::OutputLanguage::Spanish)),
         };
         let area_dlg = area_cmd.modal_dialog().expect("area dialog");
-        assert_eq!(area_dlg.title, "Property Line Area Label (m²)");
+        assert_eq!(area_dlg.title, "Property Line Area & Perimeter Label");
         let mut avals = HashMap::new();
         avals.insert("prefix".to_string(), DialogValue::Text("Área:".to_string()));
         avals.insert("unit".to_string(), DialogValue::Text("m²".to_string()));
         avals.insert("height".to_string(), DialogValue::Number(0.65));
         avals.insert("decimals".to_string(), DialogValue::Number(2.0));
+        avals.insert("include_perimeter".to_string(), DialogValue::Bool(true));
+        avals.insert("perimeter_unit".to_string(), DialogValue::Text("ml".to_string()));
         avals.insert("center".to_string(), DialogValue::Bool(false));
         avals.insert("replace".to_string(), DialogValue::Bool(true));
         let astep = area_cmd.on_dialog_response(DialogResponse::Submitted(avals));
@@ -5369,7 +5694,7 @@ mod existing_polyline_tests {
         let aplace = area_cmd.on_point([6.75, 9.35, 0.0]);
         assert!(matches!(aplace, CommandStep::Dispatch(ref s) if s == "PL_APPLY_AREA"));
         let queued = pending_area.lock().unwrap().take().expect("queued area apply");
-        assert_eq!(queued.text, "Área: 252.45 m²");
+        assert_eq!(queued.text, "Área: 252.45 m²\\PPerímetro: 64.20 ml");
     }
 
     #[test]
@@ -5379,21 +5704,66 @@ mod existing_polyline_tests {
             "Rumbos y Distancias"
         );
 
+        let large_lot = [
+            [0.0, 0.0, 0.0],
+            [150.0, 0.0, 0.0],
+            [150.0, 120.0, 0.0],
+            [0.0, 120.0, 0.0],
+        ];
+        let rec_scale = drafting::default_north_scale(&large_lot);
+        assert!(rec_scale > 5.0, "expected proportional North scale for 150x120m lot, got {rec_scale}");
+
         let pending_north = Arc::new(Mutex::new(None));
         let mut north_cmd = NorthArrowCommand {
+            owner: Some(Handle::new(50)),
             stage: NorthArrowStage::Dialog,
-            scale: 1.0,
+            recommended_scale: rec_scale,
+            scale: rec_scale,
             rotation_deg: 0.0,
+            style: survey::NorthStyle::Classic,
+            dual_north: false,
+            true_north_offset_deg: 15.0,
+            replace_existing: true,
             angle_unit: survey::AngleUnit::DmsBearings,
+            language: survey::OutputLanguage::Spanish,
             error: None,
             pending_north: Arc::clone(&pending_north),
             shared_unit: Arc::new(Mutex::new(survey::AngleUnit::DmsBearings)),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::Spanish)),
         };
         let dlg = north_cmd.modal_dialog().expect("north dialog");
         assert_eq!(dlg.title, "Property Line North Arrow");
+        // Live action switch to CompassRose + Dual North updates preview Sketch
+        let mut action_vals = HashMap::new();
+        action_vals.insert(
+            "style".to_string(),
+            DialogValue::Choice {
+                index: survey::NorthStyle::CompassRose.choice_index(),
+                text: "Compass Rose (4-Point)".to_string(),
+            },
+        );
+        action_vals.insert("dual_north".to_string(), DialogValue::Bool(true));
+        action_vals.insert("true_north_offset".to_string(), DialogValue::Number(18.5));
+        let act = north_cmd.on_dialog_action(DialogEvent {
+            control_id: "dual_north".to_string(),
+            action: "change".to_string(),
+            value: Some(DialogValue::Bool(true)),
+            current_values: action_vals,
+        });
+        assert!(matches!(act, DialogActionResponse::UpdateValues(ref u) if u.contains_key("north_preview")));
+
         let mut nvals = HashMap::new();
         nvals.insert("scale".to_string(), DialogValue::Number(1.5));
         nvals.insert("rotation".to_string(), DialogValue::Number(15.0));
+        nvals.insert(
+            "style".to_string(),
+            DialogValue::Choice {
+                index: survey::NorthStyle::Architectural.choice_index(),
+                text: "Architectural / Minimalist".to_string(),
+            },
+        );
+        nvals.insert("dual_north".to_string(), DialogValue::Bool(true));
+        nvals.insert("true_north_offset".to_string(), DialogValue::Number(12.0));
         let nstep = north_cmd.on_dialog_response(DialogResponse::Submitted(nvals));
         assert!(matches!(nstep, CommandStep::NeedPoint));
         assert!(!north_cmd.on_cursor_move([2.0, 3.0, 0.0]).is_empty());
@@ -5404,7 +5774,12 @@ mod existing_polyline_tests {
             .unwrap()
             .take()
             .expect("queued north insert");
-        let insert_entity = drafting::build_north_insert(
+        assert_eq!(queued_north.style, survey::NorthStyle::Architectural);
+        assert!(queued_north.dual_north);
+        assert!((queued_north.true_north_offset_deg - 12.0).abs() < 1.0e-9);
+        let insert_entity = drafting::build_north_insert_for_block(
+            queued_north.style.block_name(),
+            queued_north.owner,
             queued_north.insertion,
             "Property Line",
             queued_north.scale,
@@ -5413,9 +5788,20 @@ mod existing_polyline_tests {
         let EntityType::Insert(ins) = insert_entity else {
             panic!("expected Insert entity");
         };
-        assert_eq!(ins.block_name, drafting::NORTH_BLOCK_NAME);
+        assert_eq!(ins.block_name, "OCS_NORTH_ARCH");
         assert!((ins.x_scale() - 1.5).abs() < 1.0e-9);
         assert!((ins.rotation - 15.0_f64.to_radians()).abs() < 1.0e-9);
+        let dual_entities = drafting::build_dual_north_entities(
+            queued_north.owner,
+            queued_north.insertion,
+            "Property Line",
+            queued_north.scale,
+            queued_north.rotation_deg,
+            queued_north.true_north_offset_deg,
+            queued_north.angle_unit,
+            queued_north.language,
+        );
+        assert!(dual_entities.iter().any(|e| matches!(e, EntityType::MText(m) if m.value.contains("N.R.") && m.value.contains("+12°"))));
 
         let groups = PropertyLinesModule.ribbon_groups();
         let has_north_svg = groups.iter().flat_map(|g| g.tools.iter()).any(|item| {
@@ -5540,13 +5926,21 @@ mod existing_polyline_tests {
         // 5. North arrow converts 100.0000 gons rotation -> 90 degrees.
         let pending_north = Arc::new(Mutex::new(None));
         let mut north_gons = NorthArrowCommand {
+            owner: None,
             stage: NorthArrowStage::Dialog,
+            recommended_scale: 1.0,
             scale: 1.0,
             rotation_deg: 0.0,
+            style: survey::NorthStyle::Classic,
+            dual_north: false,
+            true_north_offset_deg: 0.0,
+            replace_existing: false,
             angle_unit: survey::AngleUnit::Gons,
+            language: survey::OutputLanguage::English,
             error: None,
             pending_north: Arc::clone(&pending_north),
             shared_unit: Arc::new(Mutex::new(survey::AngleUnit::Gons)),
+            shared_language: Arc::new(Mutex::new(survey::OutputLanguage::English)),
         };
         let mut nvals = HashMap::new();
         nvals.insert(
@@ -5821,10 +6215,19 @@ mod existing_polyline_tests {
             secondary_unit: Some(survey::AreaUnit::Tareas),
             use_grouping: true,
             two_lines: true,
+            language: survey::OutputLanguage::Spanish,
+            include_perimeter: true,
+            perimeter_unit: "ml".to_string(),
         };
         let decoded_area = tools::SavedAreaConfig::decode(&area_cfg.encode()).unwrap();
         assert_eq!(decoded_area.prefix, "Área=");
         assert_eq!(decoded_area.secondary_unit, Some(survey::AreaUnit::Tareas));
+        assert!(decoded_area.include_perimeter);
+        assert_eq!(decoded_area.perimeter_unit, "ml");
+        assert_eq!(
+            decoded_area.format_label(None, 120.5, false),
+            "Longitud: 120.50 ml"
+        );
 
         let table_cfg = tools::SavedTableConfig {
             title: "Cuadro | Rumbos".to_string(),

@@ -122,13 +122,16 @@ pub struct SavedAreaConfig {
     pub secondary_unit: Option<AreaUnit>,
     pub use_grouping: bool,
     pub two_lines: bool,
+    pub language: OutputLanguage,
+    pub include_perimeter: bool,
+    pub perimeter_unit: String,
 }
 
 impl SavedAreaConfig {
     pub fn encode(&self) -> String {
         let sec = self.secondary_unit.map(|u| u.code()).unwrap_or("none");
         format!(
-            "{:.4}|{}|{}|{}|{}|{}|{}|{}",
+            "{:.4}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.text_height,
             self.decimals,
             encode_field(&self.prefix),
@@ -137,6 +140,9 @@ impl SavedAreaConfig {
             sec,
             usize::from(self.use_grouping),
             usize::from(self.two_lines),
+            self.language.code(),
+            usize::from(self.include_perimeter),
+            encode_field(&self.perimeter_unit),
         )
     }
 
@@ -147,20 +153,34 @@ impl SavedAreaConfig {
         }
         let text_height: f64 = p[0].parse().ok()?;
         let decimals: usize = p[1].parse().ok()?;
+        let prefix = decode_field(p[2]);
         let secondary_unit = if p[5].eq_ignore_ascii_case("none") || p[5].is_empty() {
             None
         } else {
             Some(AreaUnit::from_code(p[5]))
         };
+        let language = p
+            .get(8)
+            .map(|c| OutputLanguage::from_code(c))
+            .unwrap_or_else(|| OutputLanguage::from_area_prefix_hint(&prefix));
+        let include_perimeter = p.get(9).is_some_and(|v| *v != "0");
+        let perimeter_unit = p
+            .get(10)
+            .map(|v| decode_field(v))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "ml".to_string());
         Some(Self {
             text_height: text_height.max(0.01),
             decimals: decimals.min(6),
-            prefix: decode_field(p[2]),
+            prefix,
             primary_unit: AreaUnit::from_code(p[3]),
             custom_symbol: decode_field(p[4]),
             secondary_unit,
             use_grouping: p[6] != "0",
             two_lines: p[7] != "0",
+            language,
+            include_perimeter,
+            perimeter_unit,
         })
     }
 
@@ -176,6 +196,50 @@ impl SavedAreaConfig {
             self.use_grouping,
             self.two_lines,
         )
+    }
+
+    pub fn format_label(
+        &self,
+        area_m2: Option<f64>,
+        perimeter_m: f64,
+        closed: bool,
+    ) -> String {
+        let perim_suffix = if self.perimeter_unit.trim().is_empty() {
+            "ml"
+        } else {
+            self.perimeter_unit.trim()
+        };
+        match area_m2 {
+            Some(a) => {
+                let area_text = self.format_area(a);
+                if self.include_perimeter && perimeter_m.is_finite() && perimeter_m > 1.0e-9 {
+                    let perim_line = survey::format_perimeter_line(
+                        perimeter_m,
+                        self.decimals,
+                        self.language.perimeter_prefix(),
+                        perim_suffix,
+                        self.use_grouping,
+                    );
+                    format!("{area_text}\\P{perim_line}")
+                } else {
+                    area_text
+                }
+            }
+            None => {
+                let prefix = if closed {
+                    self.language.perimeter_prefix()
+                } else {
+                    self.language.length_prefix()
+                };
+                survey::format_perimeter_line(
+                    perimeter_m,
+                    self.decimals,
+                    prefix,
+                    perim_suffix,
+                    self.use_grouping,
+                )
+            }
+        }
     }
 }
 
