@@ -1,6 +1,6 @@
 # Property Lines for Open CAD Studio
 
-Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, adjust, offset, edit, annotate, schedule, and export property boundaries using survey distances, quadrant bearings, azimuths, gons, and arcs.
+Plugin for **Open CAD Studio `v2026.53` (API 108)** to create, sketch, adjust, offset, edit, annotate, schedule, and export property boundaries using survey distances, quadrant bearings, azimuths, gons, and arcs.
 
 ## Features
 
@@ -25,13 +25,13 @@ Plugin for **Open CAD Studio `v2026.52` (API 81)** to create, sketch, adjust, of
 
 1. Open **Open CAD Studio** -> **Plugin Manager**.
 2. Search for **Property Lines** in the **Plugins** list (or under **Add from GitHub**, enter `AwayZz20/Property-Lines` and click **Add repository**).
-3. Select the latest compatible version (`v0.6.0+`) and click **Install**, then restart Open CAD Studio.
+3. Select the latest compatible version (`v0.6.1+`) and click **Install**, then restart Open CAD Studio.
 
 ### Option 2: Manual Install (Windows x86_64)
 
 1. Download `opencad.property_lines-windows-x86_64.dll` and `plugin.toml` (or `property-lines-v*-windows-manual.zip`) from the **Releases** page.
 2. Place both files into `%APPDATA%\OpenCADStudio\plugins\opencad.property_lines\`.
-3. Restart **Open CAD Studio** (`v2026.52` / API 81). The **Property Lines** tab will appear in the ribbon.
+3. Restart **Open CAD Studio** (`v2026.53` / API 108). The **Property Lines** tab will appear in the ribbon.
 
 ## CSV Format
 
@@ -85,6 +85,6 @@ Licensed under **GPL-3.0-only**. See [LICENSE](LICENSE).
 
 ## References
 
-- [Open CAD Studio Plugin Template](https://github.com/HakanSeven12/OpenCADStudio/tree/v2026.52/docs/plugin-template-v2)
-- [Open CAD Studio Plugin Architecture & API](https://github.com/HakanSeven12/OpenCADStudio/blob/v2026.52/docs/plugin-architecture.md)
-- [API 81 Host Contract](https://github.com/HakanSeven12/OpenCADStudio/blob/v2026.52/crates/ocs_plugin_api/src/host.rs)
+- [Open CAD Studio Plugin Template](https://github.com/HakanSeven12/OpenCADStudio/tree/v2026.53/docs/plugin-template-v2)
+- [Open CAD Studio Plugin Architecture & API](https://github.com/HakanSeven12/OpenCADStudio/blob/v2026.53/docs/plugin-architecture.md)
+- [API 108 Host Contract](https://github.com/HakanSeven12/OpenCADStudio/blob/v2026.53/crates/ocs_plugin_api/src/host.rs)

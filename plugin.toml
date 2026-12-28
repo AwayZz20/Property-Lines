@@ -1,14 +1,15 @@
 [plugin]
 id = "opencad.property_lines"
 name = "Property Lines"
-version = "0.6.0"
+version = "0.6.1"
 description = "Create property lines from a table of distances, bearings, and arcs"
 license = "GPL-3.0-only"
 repository = "AwayZz20/Property-Lines"
 
 [opencad]
-api_version = 81
-host_release = "v2026.52"
+api_version = 108
+host_release = "v2026.53"
+wire_schema = "da732df122af90b6"
 ribbon_order = 60
 command_prefixes = ["PL_"]
 xdata_apps = ["OPENCAD_PROPERTY_LINES", "OPENCAD_PROPERTY_LINES_META"]
